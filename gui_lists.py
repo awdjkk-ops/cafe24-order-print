@@ -56,7 +56,9 @@ class ListPanel(ttk.LabelFrame):
         ttk.Button(sf, text="목록 새로 고침", command=self.load).pack(side="right", padx=6)
 
         # 목록
-        lf = ttk.Frame(self); lf.grid(row=5, column=0, sticky="nsew")
+        # 목록 틀 크기를 고정해 두고(칸 너비 합만큼 창이 넓어지지 않게) 남는 칸은 가로 스크롤바로 봄
+        lf = ttk.Frame(self, width=480, height=380); lf.grid(row=5, column=0, sticky="nsew")
+        lf.grid_propagate(False)
         lf.columnconfigure(0, weight=1); lf.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(lf, columns=[c[0] for c in cols], show="headings", height=12, selectmode="extended")
         for key, label, w in cols:
@@ -341,7 +343,7 @@ class ListsTab(ttk.Frame):
     def __init__(self, master, app):
         super().__init__(master, padding=12, style="Page.TFrame")
         self.app = app
-        self.columnconfigure(0, weight=1); self.columnconfigure(1, weight=1); self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1, uniform="panel"); self.columnconfigure(1, weight=1, uniform="panel"); self.rowconfigure(0, weight=1)
 
         def v_black(v):
             if not (v["name"] or v["address"] or v["phone"]):
