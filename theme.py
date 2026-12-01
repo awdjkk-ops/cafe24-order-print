@@ -58,10 +58,11 @@ def _round_button(st, name, fill, line, hover, press, dis_fill, dis_line, r=RADI
         ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
 
 
-def _round_field(st, name, inner):
+def _round_field(st, name, inner, fill=None):
     el = name.replace(".", "_") + "_rf"
-    n = _rr(48, 32, 7, CARD, LINE_STRONG)
-    fo = _rr(48, 32, 7, CARD, GREEN, bw=2)
+    fill = fill or CARD
+    n = _rr(48, 32, 7, fill, LINE_STRONG)
+    fo = _rr(48, 32, 7, fill, GREEN, bw=2)
     di = _rr(48, 32, 7, "#F4F4F2", LINE)
     st.element_create(el, "image", n, ("disabled", di), ("focus", fo), border=8, padding=(2, 1), sticky="nsew")
     st.layout(name, [(el, {"sticky": "nsew", "children": inner})])
@@ -193,6 +194,11 @@ def apply(root):
     st.configure("TLabelframe", background=BG)
     # 입력칸
     _round_field(st, "TEntry", [("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})])
+    # 고친 칸 (정보 창 등): 연한 녹색 입력칸
+    _round_field(st, "Edited.TEntry", [("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})],
+                 fill=HILITE)
+    st.configure("Edited.TEntry", fieldbackground=HILITE)
+    st.map("Edited.TEntry", fieldbackground=[("!disabled", HILITE)])
     _round_field(st, "TCombobox", [("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
                                    ("Combobox.padding", {"expand": "1", "sticky": "nsew",
                                                          "children": [("Combobox.textarea", {"sticky": "nsew"})]})])
