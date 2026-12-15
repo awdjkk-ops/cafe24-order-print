@@ -1828,6 +1828,12 @@ def print_orders(cfg, token, orders, kind, progress=None, record=True, end_sheet
         state["last_print"] = {"pdf": str(pdf), "time": now.strftime("%m/%d %H:%M"), "count": len(orders)}
         write_json(STATE_FILE, state)
     add_history(kind, orders, pdf, pages, LAST_PMAP)
+    if record and orders:
+        try:                                     # 배송 탭에서 '출력함'을 두 PC가 함께 보도록 배송 시트에 적음
+            import shipping
+            shipping.share_printed(cfg, [o["order_id"] for o in orders])
+        except Exception as e:
+            log.warning(f"[출력 기록 공유] 건너뜀: {e}")
     return pdf, pages
 
 

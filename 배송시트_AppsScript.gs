@@ -12,11 +12,14 @@
  * 롯데택배 탭: 롯데택배에서 받은 엑셀을 머리줄째 그대로 아래로 계속 붙여넣기
  *   (운송장번호, 상품명(=카페24 주문번호), 수하인명, 집하일자 칸을 머리줄 이름으로 찾음)
  * 바코드스캔 탭: A칸 = 날짜 줄과 스캔한 송장번호, B칸 = 프로그램이 적는 처리 결과
+ * 출력기록 탭: 주문서를 출력한 PC가 주문번호·출력 시각·PC를 적음 (자동으로 만들어짐, 손대지 않아도 됨)
  *   (E~H칸 VLOOKUP 등은 자유롭게 써도 됩니다)
  */
 
 const LOTTE_SHEET = '롯데택배';
 const SCAN_SHEET = '바코드스캔';
+const PRINT_SHEET = '출력기록';   // 프로그램이 출력한 주문을 적는 탭 (없으면 자동으로 만듦)
+const SCRIPT_VERSION = 2;
 
 function sheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -98,6 +101,37 @@ function markScans_(rows, text) {
   return { marked: n };
 }
 
+/** 출력 기록 적기: ids "주문1,주문2", t 시각, pc */
+function addPrinted_(ids, t, pc) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(PRINT_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(PRINT_SHEET);
+    sh.appendRow(['주문번호', '출력 시각', 'PC']);
+  }
+  const rows = String(ids || '').split(',').map(function (x) { return x.trim(); }).filter(String)
+    .map(function (id) { return [id, String(t || ''), String(pc || '')]; });
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
+  return { added: rows.length };
+}
+
+/** 최근 days일 출력 기록: {주문번호: [시각, PC]} (가장 처음 출력한 때) */
+function listPrinted_(days) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(PRINT_SHEET);
+  if (!sh || sh.getLastRow() < 2) return { items: {} };
+  const limit = Number(days) > 0 ? Number(days) : 30;
+  const since = new Date(); since.setDate(since.getDate() - limit);
+  const sinceTxt = Utilities.formatDate(since, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, 3).getDisplayValues();
+  const out = {};
+  for (let i = 0; i < vals.length; i++) {
+    const id = vals[i][0], t = vals[i][1];
+    if (!id || t.slice(0, 10) < sinceTxt) continue;
+    if (!out[id] || t < out[id][0]) out[id] = [t, vals[i][2]];
+  }
+  return { items: out };
+}
+
 function out_(e, obj) {
   const cb = e && e.parameter && e.parameter.callback;
   const json = JSON.stringify(obj);
@@ -109,10 +143,16 @@ function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
     let res;
-    if (p.action === 'ping') res = { version: 1, lotte: !!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOTTE_SHEET),
+    if (p.action === 'ping') res = { version: SCRIPT_VERSION, lotte: !!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOTTE_SHEET),
                                      scan: !!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SCAN_SHEET) };
     else if (p.action === 'listLotte') res = listLotte_(p.days);
     else if (p.action === 'listScans') res = listScans_();
+    else if (p.action === 'listPrinted') res = listPrinted_(p.days);
+    else if (p.action === 'addPrinted') {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try { res = addPrinted_(p.ids, p.t, p.pc); } finally { lock.releaseLock(); }
+    }
     else if (p.action === 'markScans') {
       const lock = LockService.getScriptLock();
       lock.waitLock(20000);

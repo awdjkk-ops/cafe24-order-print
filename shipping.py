@@ -178,51 +178,108 @@ def fetch_raw(cfg, token, ids, progress=None):
     return got
 
 
-def plan(scan, orders):
-    """표에 보일 줄 목록 (송장 순서 = 처음 찍힌 순서). 한 주문은 처음 찍힌 송장 하나로만 처리.
-    줄: {waybill, order, name, items(배송할 품목코드), status, note, kind, check, rows, bundle(n/m), extra_wb}"""
-    lines, owner = [], {}
+NAVER_PLACES = {"NCHECKOUT": "네이버페이", "shopn": "스마트스토어"}   # 서로 같은 송장을 못 씀
+
+
+def place_of(o):
+    return str((o or {}).get("order_place_id") or "")
+
+
+def place_name(o):
+    pid = place_of(o)
+    if pid in ("", "cafe24", "self", "mobile"):
+        return "카페24"
+    return op.PLACE_NAMES.get(pid, pid)
+
+
+def conflict(a, b):
+    """같은 송장을 함께 쓸 수 없는 경로 조합 (네이버페이 ↔ 스마트스토어)"""
+    pa, pb = place_of(a), place_of(b)
+    return pa in NAVER_PLACES and pb in NAVER_PLACES and pa != pb
+
+
+def rkey(o):
+    rcv = ((o or {}).get("receivers") or [{}])[0] or {}
+    return (_k(rcv.get("name")), _k(rcv.get("address_full")))
+
+
+def mmdd(s):
+    """'20261215' 또는 '2026-12-15T16:02:11+09:00' → '12/15' / '12/15 16:02'"""
+    s = str(s or "")
+    d = re.sub(r"\D", "", s)
+    if len(d) >= 12:
+        return f"{d[4:6]}/{d[6:8]} {d[8:10]}:{d[10:12]}"
+    if len(d) >= 8:
+        return f"{d[4:6]}/{d[6:8]}"
+    return s
+
+
+def ship_items(o):
+    return [i.get("order_item_code") for i in (o or {}).get("items") or [] if str(i.get("order_status")) in SHIP_OK]
+
+
+def _line(**kw):
+    ln = {"waybill": "", "order": "", "name": "", "items": [], "status": "", "note": "", "kind": "ok", "check": False,
+          "rows": [], "bundle": None, "excel": False, "extra_wb": [], "own_wb": "", "group": 0, "place": "",
+          "role": "scan"}
+    ln.update(kw)
+    return ln
+
+
+def plan(scan, orders, remaining=None, printed=None):
+    """표에 보일 줄 목록 (송장마다 한 묶음, 묶음 있는 송장이 맨 위).
+    kind: ok 배송 / claim 취소·반품 신청 / bundle 묶음 후보(송장 있음, 기본 체크) / nowb 송장 없는 같은 받는 분 주문
+    (기본 해제) / conflict 네이버페이↔스마트스토어라 같은 송장 불가(자체배송) / shipped·extra·wait 건너뜀 / err"""
+    printed = printed or {}
+    remaining = remaining or {}
+    lotte_orders = {o for e in scan["lotte"].values() for o in e["orders"]}
+    groups, owner, used = [], {}, set()
     wbs = sorted(scan["waybills"].items(), key=lambda kv: kv[1]["first"])
     for w, info in wbs:
         for o in info["orders"]:
             owner.setdefault(o, w)
-    for w, info in wbs:
+    cand = bundle_candidates(scan)
+    for gi, (w, info) in enumerate(wbs):
+        g = []
         n_orders = len(info["orders"])
+        base = None
         for k, oid in enumerate(info["orders"], 1):
-            ln = {"waybill": w, "order": oid, "name": info["name"], "items": [], "status": "", "note": "",
-                  "kind": "ok", "check": False, "rows": info["rows"], "bundle": (k, n_orders) if n_orders > 1 else None,
-                  "excel": info["excel"], "extra_wb": []}
+            ln = _line(waybill=w, order=oid, name=info["name"], rows=info["rows"], excel=info["excel"], group=gi,
+                       bundle=(k, n_orders) if n_orders > 1 else None)
             if owner[oid] != w:
                 ln.update(kind="extra", status="-", note=f"추가 상자 (주문은 송장 {owner[oid]}로 처리)")
-                lines.append(ln)
+                g.append(ln)
                 continue
             o = orders.get(oid)
+            used.add(oid)
             if not o:
                 ln.update(kind="err", status="찾을 수 없음", note="카페24에서 주문을 찾지 못함")
-                lines.append(ln)
+                g.append(ln)
                 continue
+            base = base or o
             rcv = (o.get("receivers") or [{}])[0] or {}
-            ln["name"] = rcv.get("name") or ln["name"]
             items = o.get("items") or []
             sts = [str(i.get("order_status") or "") for i in items]
-            ok_items = [i.get("order_item_code") for i in items if str(i.get("order_status")) in SHIP_OK]
+            ok_items = ship_items(o)
             claim = [s for s in sts if s[:1] in ("C", "R", "E") and s not in ("C40", "C41", "C47", "C48", "C49")]
-            names = sorted(set(st_name(s) for s in sts)) or ["-"]
-            ln["status"] = " · ".join(names)
-            ln["items"] = ok_items
-            if ok_items:
-                ln["kind"], ln["check"] = "ok", True
-                left = len(items) - len(ok_items)
+            ln.update(name=rcv.get("name") or ln["name"], status=" · ".join(sorted(set(st_name(s) for s in sts))) or "-",
+                      items=ok_items, place=place_name(o))
+            if base is not o and conflict(base, o):
+                ln.update(kind="conflict", check=False,
+                          note=f"{place_name(o)} — 같은 송장 불가 → 카페24에서 자체배송으로 처리")
+            elif ok_items:
+                ln.update(kind="ok", check=True)
                 notes = []
                 if claim:
                     ln["kind"] = "claim"
-                    notes.append(f"{'·'.join(sorted(set(st_name(s) for s in claim)))} 있음 — 확인 필요")
+                    notes.append(f"{'·'.join(sorted(set(st_name(s) for s in claim)))} 있음 — 상자가 나갔으면 체크 유지")
+                left = len(items) - len(ok_items)
                 if left and not claim:
                     notes.append(f"배송준비중 아닌 품목 {left}개는 빠짐")
                 if ln["excel"]:
                     notes.append("엑셀 만들었지만 아직 배송준비중 (업로드 확인)")
                 ln["note"] = " / ".join(notes)
-            elif all(s in SHIPPED for s in sts if not s.startswith("C4")) and any(s in SHIPPED for s in sts):
+            elif any(s in SHIPPED for s in sts) and all(s in SHIPPED or s.startswith("C4") for s in sts):
                 ln.update(kind="shipped", note="이미 배송됨 (건너뜀)")
             elif claim:
                 ln.update(kind="claim", note=f"{'·'.join(sorted(set(st_name(s) for s in claim)))} — 배송할 품목 없음")
@@ -230,47 +287,122 @@ def plan(scan, orders):
                 ln.update(kind="shipped", note="취소된 주문 (건너뜀)")
             else:
                 ln.update(kind="wait", note="배송준비중 품목 없음 (건너뜀)")
-            lines.append(ln)
-    # 묶음 후보: 같은 받는 분의 안 찍힌 송장 주문 중 카페24 받는 분·주소가 완전히 같고 배송준비중인 것
-    cand = bundle_candidates(scan)
-    used = {ln["order"] for ln in lines}
-    out = []
-    for ln in lines:
-        out.append(ln)
-        if ln["kind"] in ("extra", "err") or ln is not next(x for x in lines if x["waybill"] == ln["waybill"]):
-            continue
-        base = orders.get(ln["order"])
-        if not base:
-            continue
-        brcv = (base.get("receivers") or [{}])[0] or {}
-        for oid, w2 in cand.get(ln["waybill"], []):
-            o = orders.get(oid)
-            if not o or oid in used:
-                continue
-            rcv = (o.get("receivers") or [{}])[0] or {}
-            if (_k(rcv.get("name")), _k(rcv.get("address_full"))) != (_k(brcv.get("name")), _k(brcv.get("address_full"))):
-                continue
-            ok_items = [i.get("order_item_code") for i in o.get("items") or [] if str(i.get("order_status")) in SHIP_OK]
-            if not ok_items:
-                continue
-            used.add(oid)
-            out.append({"waybill": ln["waybill"], "order": oid, "name": rcv.get("name") or "", "items": ok_items,
-                        "status": " · ".join(sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))),
-                        "note": f"묶음 후보 — 같은 받는 분, 송장 {w2}는 안 찍힘. 같은 상자로 나가면 체크",
-                        "kind": "bundle", "check": True, "rows": ln["rows"], "bundle": None, "excel": False,
-                        "extra_wb": [], "own_wb": w2})
-    lines = out
+            g.append(ln)
+        # 묶음 후보 (같은 받는 분) — 찍힌 주문이 아직 보낼 수 있을 때만
+        if base is not None and any(x["kind"] in ("ok", "claim") for x in g):
+            bkey, wdate = rkey(base), info.get("date", "")
+            for oid, w2 in cand.get(w, []):
+                o = orders.get(oid)
+                if not o or oid in used or rkey(o) != bkey or not ship_items(o):
+                    continue
+                used.add(oid)
+                d2 = scan["lotte"].get(w2, {}).get("date", "")
+                other_day = bool(d2 and wdate and d2 != wdate)
+                ln = _line(waybill=w, order=oid, name=((o.get("receivers") or [{}])[0] or {}).get("name") or "",
+                           items=ship_items(o), rows=info["rows"], group=gi, own_wb=w2, place=place_name(o),
+                           role="cand", other_day=other_day,
+                           status=" · ".join(sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))))
+                if conflict(base, o):
+                    ln.update(kind="conflict", check=False,
+                              note=f"{place_name(o)} — 같은 송장 불가 → 카페24에서 자체배송으로 처리")
+                else:
+                    ln.update(kind="bundle", check=True,
+                              note=f"묶음 후보 · 송장 {w2}({mmdd(d2) or '?'} 발행"
+                                   + (" · 다른 날 송장" if other_day else "") + ") 안 찍힘")
+                g.append(ln)
+            for oid, o in remaining.items():
+                if oid in used or oid in lotte_orders or rkey(o) != bkey or not ship_items(o):
+                    continue
+                used.add(oid)
+                pr = printed.get(oid)
+                ptxt = f"{mmdd(pr[0])} 출력함({pr[1]})" if pr else "출력 기록 없음 — 아직 안 뽑았을 수 있음"
+                ln = _line(waybill=w, order=oid, name=((o.get("receivers") or [{}])[0] or {}).get("name") or "",
+                           items=ship_items(o), rows=info["rows"], group=gi, place=place_name(o), role="cand",
+                           printed=bool(pr),
+                           status=" · ".join(sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))))
+                if conflict(base, o):
+                    ln.update(kind="conflict", check=False,
+                              note=f"{place_name(o)} · 송장 없음 — 같은 송장 불가 → 자체배송으로 처리 · {ptxt}")
+                else:
+                    ln.update(kind="nowb", check=False,
+                              note=f"송장 없음 · {mmdd(o.get('order_date'))} 주문 · {ptxt}")
+                g.append(ln)
+        groups.append(g)
     # 같은 주문이 다른 송장에도 찍혔으면 표시
-    for ln in lines:
-        if ln["kind"] != "extra":
-            ln["extra_wb"] = [x["waybill"] for x in lines if x["order"] == ln["order"] and x["kind"] == "extra"]
+    flat = [ln for g in groups for ln in g]
+    for ln in flat:
+        if ln["kind"] not in ("extra",) and ln["role"] == "scan":
+            ln["extra_wb"] = [x["waybill"] for x in flat if x["order"] == ln["order"] and x["kind"] == "extra"]
             if ln["extra_wb"]:
                 ln["note"] = (ln["note"] + " / " if ln["note"] else "") + f"추가 상자 {len(ln['extra_wb'])}개"
-    return lines
+
+    def rank(g):
+        kinds = {x["kind"] for x in g}
+        if kinds & {"bundle", "nowb", "conflict"}:
+            return 0
+        if kinds & {"claim", "err"}:
+            return 1
+        if kinds & {"ok"}:
+            return 2
+        return 3
+    groups.sort(key=rank)
+    return [ln for g in groups for ln in g]
+
+
+def review_lines(lines):
+    """확인 창에 보일 줄: 묶음 있는 송장의 모든 줄 + 취소·반품 신청 줄"""
+    gids = {ln["group"] for ln in lines if ln["kind"] in ("bundle", "nowb", "conflict")}
+    return [ln for ln in lines if ln["group"] in gids or ln["kind"] == "claim"]
+
+
+def fetch_remaining(cfg, token, days=14):
+    """카페24 배송준비중 주문 (송장 없는 같은 받는 분 주문 찾기용) {주문번호: 주문}"""
+    c = dict(cfg)
+    c["order_status"], c["lookback_days"] = ["N20"], max(int(days), 14)
+    return {o["order_id"]: o for o in op.fetch_orders(c, token, raw=True) if o.get("canceled") != "T"}
+
+
+def load_printed(cfg, days=30):
+    """출력 기록: 배송 시트 '출력기록' 탭 + 이 PC 기록. 돌려줌: ({주문: [시각, PC]}, 시트 코드가 예전 버전인지)"""
+    out, old = {}, False
+    try:
+        out = dict(C.sheet_call(ship_url(cfg), "listPrinted", retries=2, days=int(days)).get("items", {}))
+    except C.SheetError as e:
+        old = "알 수 없는 요청" in str(e)
+        if not old:
+            op.log.warning(f"[배송] 출력 기록 읽기 실패: {e}")
+    for oid, t in (op.read_json(op.PRINTED_FILE, {}) or {}).items():
+        out.setdefault(oid, [str(t), pc_name()])
+    return out, old
+
+
+# ---------------------------------------------------------------- 출력 기록 공유 (출력한 PC → 배송 시트)
+SHARE_PENDING = Path(__file__).resolve().parent / "data" / "print_share_pending.json"
+
+
+def share_printed(cfg, ids):
+    """주문서 출력 후 호출. 실패해도 출력에는 영향 없음 — 다음 출력 때 같이 다시 보냄."""
+    if not ship_url(cfg):
+        return
+    pend = op.read_json(SHARE_PENDING, [])
+    t = dt.datetime.now().isoformat(timespec="seconds")
+    pend.append({"ids": list(dict.fromkeys(ids)), "t": t})
+    op.write_json(SHARE_PENDING, pend)
+    left = []
+    for k, e in enumerate(pend):
+        try:
+            for j in range(0, len(e["ids"]), 200):
+                C.sheet_call(ship_url(cfg), "addPrinted", retries=1, ids=",".join(e["ids"][j:j + 200]),
+                             t=e["t"], pc=pc_name())
+        except Exception as ex:
+            op.log.warning(f"[출력 기록 공유] 배송 시트에 못 적음 (다음에 다시): {ex}")
+            left = pend[k:]
+            break
+    op.write_json(SHARE_PENDING, left)
 
 
 def selected(lines):
-    return [ln for ln in lines if ln["check"] and ln["items"]]
+    return [ln for ln in lines if ln["check"] and ln["items"] and ln["kind"] not in ("conflict", "done")]
 
 
 def write_csv(lines, path=None):
@@ -301,7 +433,8 @@ def rows_to_mark(scan, lines, done_orders):
     for w, lns in by_wb.items():
         if w not in scan["waybills"]:
             continue
-        if not all(ln["order"] in done_orders or ln["kind"] in ("shipped", "extra", "bundle") for ln in lns):
+        if not all(ln["order"] in done_orders or ln["kind"] in ("shipped", "extra", "bundle", "nowb", "conflict")
+                   or ln["role"] == "cand" for ln in lns):
             continue
         if any(ln["order"] in done_orders for ln in lns):
             now.extend(scan["waybills"][w]["rows"])
