@@ -13,6 +13,7 @@ import print_schedule as sch
 from gui_admin import AdminTab
 from gui_courier import CourierTab
 from gui_lists import ListsTab
+from gui_ship import ShipTab
 from gui_labels import LabelTab
 from gui_scroll import scrolled
 from gui_tax import TaxTab
@@ -93,6 +94,7 @@ class App(tk.Tk):
         self.print_tab = add("print", "출력", lambda p: ttk.Frame(p, padding=12, style="Page.TFrame"))
         self.courier_tab = add("courier", "택배", lambda p: CourierTab(p, self))
         self.label_tab = add("label", "라벨", lambda p: LabelTab(p, self))
+        self.ship_tab = add("ship", "배송", lambda p: ShipTab(p, self))
         self.lists_tab = add("lists", "블랙리스트·추가배송", lambda p: ListsTab(p, self))
         self.sched_tab = add("sched", "자동 출력 설정", lambda p: ScheduleTab(p, on_saved=self.refresh_status))
         self.admin_tab = add("admin", "관리", lambda p: AdminTab(p, self))

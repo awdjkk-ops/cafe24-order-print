@@ -45,7 +45,7 @@ class AdminTab(ttk.Frame):
         ttk.Button(f, text="② 인증 완료", command=self.finish_auth).grid(row=2, column=2)
 
         # 1-2. 구글 시트 (블랙리스트·추가배송)
-        f = ttk.LabelFrame(left, text=" 구글 시트 연결 (블랙리스트·추가배송) ", padding=10)
+        f = ttk.LabelFrame(left, text=" 구글 시트 연결 (블랙리스트·추가배송 · 배송) ", padding=10)
         f.grid(row=2, column=0, sticky="we", pady=(10, 0))
         hint(f, "웹 도구에서 쓰던 Apps Script 주소(https://script.google.com/macros/s/.../exec)를 넣으세요. "
                 "웹 도구와 같은 구글 시트를 함께 씁니다. 이 주소는 이 PC의 config.json에만 저장됩니다.",
@@ -54,6 +54,15 @@ class AdminTab(ttk.Frame):
         ttk.Button(f, text="저장", command=self.save_sheet).grid(row=1, column=1, padx=6)
         ttk.Button(f, text="연결 확인", command=self.test_sheet).grid(row=1, column=2)
         self.sheet_lb = ttk.Label(f, text=""); self.sheet_lb.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(f, text="배송 시트 주소 (배송 탭 — 롯데택배·바코드스캔 탭이 있는 새 시트)").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(10, 2))
+        self.ship_url = ttk.Entry(f, width=46, show="•"); self.ship_url.grid(row=4, column=0, sticky="w")
+        ttk.Button(f, text="저장", command=self.save_ship_sheet).grid(row=4, column=1, padx=6)
+        ttk.Button(f, text="연결 확인", command=self.test_ship_sheet).grid(row=4, column=2)
+        self.ship_lb = ttk.Label(f, text=""); self.ship_lb.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Button(f, text="배송 시트용 Apps Script 코드 열기", style="Ghost.TButton",
+                   command=lambda: op.open_file(str(op.BASE_DIR / "배송시트_AppsScript.gs"))).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # 2. 프린터
         f = ttk.LabelFrame(left, text=" 프린터 ", padding=10); f.grid(row=3, column=0, sticky="we", pady=(10, 0))
@@ -473,6 +482,11 @@ class AdminTab(ttk.Frame):
             foreground="#1B7F3B" if op.find_sumatra(cfg) else "#C62828")
         self.printer.set(cfg.get("printer_name") or DEFAULT_PRINTER)
         self.sheet_url.delete(0, "end"); self.sheet_url.insert(0, cfg.get("sheet_api_url", ""))
+        self.ship_url.delete(0, "end"); self.ship_url.insert(0, cfg.get("ship_sheet_url", ""))
+        if not cfg.get("ship_sheet_url"):
+            self.ship_lb.configure(text="연결 안 됨 (배송 탭을 쓰려면 주소를 넣어주세요)", foreground="#B25B00")
+        elif not self.ship_lb.cget("text").startswith("연결됨"):
+            self.ship_lb.configure(text="주소 저장됨 · [연결 확인]을 눌러 확인하세요", foreground="#555555")
         cal = op.label_calibration()
         for k, w in self.cal.items():
             w.set(f"{float(cal.get(k, 0)):.1f}")
@@ -561,6 +575,32 @@ class AdminTab(ttk.Frame):
         self.app.cfg = op.load_config()
         messagebox.showinfo("저장 완료", "구글 시트 연결 주소를 저장했습니다. [연결 확인]으로 확인해 보세요.")
         self.refresh()
+
+    def save_ship_sheet(self):
+        cfg = op.read_json(op.CONFIG_FILE, {})
+        cfg["ship_sheet_url"] = self.ship_url.get().strip()
+        op.write_json(op.CONFIG_FILE, cfg)
+        self.app.cfg = op.load_config()
+        messagebox.showinfo("저장 완료", "배송 시트 주소를 저장했습니다. [연결 확인]으로 확인해 보세요.")
+        self.refresh()
+        st = getattr(self.app, "ship_tab", None)
+        if st is not None:
+            st.refresh()
+
+    def test_ship_sheet(self):
+        import courier as C
+        url = (self.app.cfg or {}).get("ship_sheet_url", "")
+
+        def work():
+            return C.sheet_call(url, "ping")
+
+        def done(r):
+            miss = [n for n, k in (("롯데택배", "lotte"), ("바코드스캔", "scan")) if not r.get(k)]
+            if miss:
+                self.ship_lb.configure(text=f"연결됨 · 하지만 탭이 없습니다: {', '.join(miss)} (탭 이름 확인)", foreground="#C62828")
+            else:
+                self.ship_lb.configure(text="연결됨 · 롯데택배·바코드스캔 탭 확인", foreground="#1B7F3B")
+        self.app.bg(work, done, "배송 시트 확인 중...")
 
     def test_sheet(self):
         import courier as C
