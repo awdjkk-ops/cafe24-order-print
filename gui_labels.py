@@ -254,8 +254,12 @@ class LabelTab(ttk.Frame):
             elif it is None:
                 cv.create_rectangle(x, y, x + CELL_W, y + CELL_H - 2, fill=EMPTY_BG, outline=BORDER, dash=(2, 2), tags=tag)
             elif it["type"] == "NAME":
-                color = "#" + L.name_color(it, ykeys)[2:]
-                cv.create_rectangle(x, y, x + CELL_W, y + CELL_H - 2, fill=color, outline=BORDER, tags=tag)
+                cols = L.name_colors(it, ykeys)
+                for ci, fill in enumerate(cols):                # 해당 색 수만큼 좌우로 나눠 칠함
+                    x0 = x + CELL_W * ci / len(cols)
+                    cv.create_rectangle(x0, y, x + CELL_W * (ci + 1) / len(cols), y + CELL_H - 2, fill="#" + fill[2:],
+                                        outline="", tags=tag)
+                cv.create_rectangle(x, y, x + CELL_W, y + CELL_H - 2, outline=BORDER, tags=tag)
                 cv.create_text(x + CELL_W / 2, y + CELL_H / 2 - 1, text=L.name_text(it, self.f_name.measure, CELL_W - 8) if it.get("n", 1) >= 2
                                else self._cut(it["text"], self.f_name, CELL_W - 8),
                                font=self.f_name, tags=tag)

@@ -11,7 +11,8 @@ PER_PAGE = 145
 COLS, ROWS = 5, 29
 WEBSITE = "www.beadsmaker.com"
 PINK, YELLOW, GREY, OPT_BLUE = "FFFFC0CB", "FFFFFF00", "FFBFBFBF", "FF4F81BD"
-GREEN = "FFB7E4B0"      # 스마트스토어 주문이 들어 있는 묶음배송 (연한 초록)
+GREEN = "FFB7E4B0"      # 스마트스토어 주문이 들어 있는 고객 (연한 초록)
+SKY = "FFBDE6FF"        # 이전 주문(배송보류 등 아직 안 나감)과 묶음 가능 (연한 하늘)
 
 # 라벨지 실제 규격(mm) — 30x9mm 칸, 가로 간격 5mm, 세로는 틈 없음
 SHEET = {"left": 20.0, "top": 18.0, "w": 30.0, "h": 9.0, "pitch_x": 35.0, "pitch_y": 9.0}
@@ -61,25 +62,40 @@ def _approx_width(text, size):
 
 
 def yellow_keys(rows):
-    """이름 칸 색: {고객(이름+주소): 색}
-    - 그 고객의 주문 중에 스마트스토어 주문이 하나라도 있으면 연한 초록 (묶음배송이든 아니든)
-    - 스마트스토어 없이 묶음배송(주문 2건 이상)이면 노랑
-    - 나머지는 분홍 (여기에 없음)"""
-    by, smart = {}, set()
+    """이름 칸 색: {고객(이름+주소): [색, ...]} — 해당되는 색만 왼쪽부터 칸을 나눠 칠함
+    - 노랑: 오늘 묶음배송 (주문 2건 이상)
+    - 초록: 그 고객의 주문 중에 스마트스토어 주문이 있음
+    - 하늘: 이전 주문(배송보류 등 아직 안 나감)과 묶음 가능
+    - 해당 없으면 분홍 (여기에 없음)"""
+    by, smart, prev = {}, set(), set()
     for r in rows:
         k = _t(r, "수령인") + "||" + _t(r, "주소")
         by.setdefault(k, set()).add(_t(r, "주문번호"))
         if r.get("_place") == "shopn":
             smart.add(k)
-    out = {k: YELLOW for k, v in by.items() if len(v) >= 2}
-    out.update({k: GREEN for k in smart})
+        if r.get("_prev"):
+            prev.add(k)
+    out = {}
+    for k, v in by.items():
+        cols = ([YELLOW] if len(v) >= 2 else []) + ([GREEN] if k in smart else []) + ([SKY] if k in prev else [])
+        if cols:
+            out[k] = cols
     return out
 
 
-def name_color(item, ykeys):
+def name_colors(item, ykeys):
+    """이름 칸에 칠할 색 목록 (1~3개, 왼쪽부터)"""
     if isinstance(ykeys, dict):
-        return ykeys.get(item["key"], PINK)
-    return YELLOW if item["key"] in ykeys else PINK
+        v = ykeys.get(item["key"])
+        if isinstance(v, list) and v:
+            return v
+        return [v] if v else [PINK]
+    return [YELLOW] if item["key"] in ykeys else [PINK]
+
+
+def name_color(item, ykeys):
+    """(예전 호환) 첫 번째 색"""
+    return name_colors(item, ykeys)[0]
 
 
 def split_break(rows):
@@ -148,6 +164,20 @@ ROW_HEIGHTS = [2.45, 9.0, 9.0, 7.5, 9.0, 9.0, 7.5, 9.0, 9.0, 7.5, 9.0, 9.0, 7.5,
 ANCHORS = [0, 6, 12, 18, 24]
 
 
+def _xlsx_fill(cols):
+    """한 색이면 단색, 여러 색이면 경계가 딱 끊기는 가로 그라데이션으로 칸을 나눠 칠함"""
+    from openpyxl.styles import PatternFill, GradientFill
+    from openpyxl.styles.colors import Color
+    from openpyxl.styles.fills import Stop
+    if len(cols) == 1:
+        return PatternFill("solid", fgColor=cols[0])
+    n, stops = len(cols), []
+    for i, col in enumerate(cols):
+        stops.append(Stop(Color(rgb=col), i / n))
+        stops.append(Stop(Color(rgb=col), (i + 1) / n - (0.0001 if i + 1 < n else 0)))
+    return GradientFill(type="linear", degree=0, stop=stops)
+
+
 def write_label_xlsx(pages, ykeys, path):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -181,7 +211,7 @@ def write_label_xlsx(pages, ykeys, path):
                                 if item.get("n", 1) >= 2 else item["text"])     # 묶음이 아니면 예전 그대로
                     c.font = Font(**{**base, "size": 9}, bold=True)
                     c.alignment = center_top
-                    c.fill = PatternFill("solid", fgColor=name_color(item, ykeys))
+                    c.fill = _xlsx_fill(name_colors(item, ykeys))
                 elif not item["line2"]:
                     ws.merge_cells(start_row=r1, start_column=a, end_row=r2, end_column=a + 4)
                     c = ws.cell(r1, a, item["line1"]); c.font = Font(**base); c.alignment = center_top
@@ -333,8 +363,11 @@ def write_label_pdf(pages, ykeys, path, cal=None, fonts=(None, None)):
                 text(c.drawCentredString, (x + w / 2) * mm, top - h * mm + web_h * mm * 0.28, WEBSITE, bold=True)
                 inner = (w - 1.0) * mm
                 if item["type"] == "NAME":
-                    c.setFillColor(_hex(name_color(item, ykeys)))
-                    c.rect(x * mm, top - text_h * mm, w * mm, text_h * mm, stroke=0, fill=1)
+                    cols = name_colors(item, ykeys)
+                    for ci, fill in enumerate(cols):           # 해당 색 수만큼 좌우로 나눠 칠함
+                        c.setFillColor(_hex(fill))
+                        c.rect((x + w * ci / len(cols)) * mm, top - text_h * mm, (w / len(cols)) * mm + (0.05 * mm if ci + 1 < len(cols) else 0),
+                               text_h * mm, stroke=0, fill=1)
                     c.setFillColor(_hex("FF000000")); c.setFont(fb, 8)
                     text(c.drawCentredString, (x + w / 2) * mm, top - 0.4 * mm - 8 * 0.9,
                          name_text(item, lambda t: _width(t, fb, 8), inner) if item.get("n", 1) >= 2

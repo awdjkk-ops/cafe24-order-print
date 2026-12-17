@@ -1035,7 +1035,7 @@ def _rcv_key(o):
 
 def prev_bundle(cfg, token, orders):
     """최근 PREV_DAYS일 택배 파일에 넣었지만 카페24에서 아직 발송 안 된 주문 중, 오늘 대기 주문과 이름·주소가 같은 것.
-    돌려줌: (화면 글, 복사 글) — 묶음배송 확인과 같은 복사 양식"""
+    돌려줌: (화면 글, 복사 글, 오늘 주문 중 해당 주문번호 set) — 묶음배송 확인과 같은 복사 양식"""
     done = read_json(COURIER_DONE_FILE, {})
     cut = (dt.datetime.now() - dt.timedelta(days=PREV_DAYS)).isoformat()
     today_ids = {o["order_id"] for o in orders}
@@ -1045,14 +1045,14 @@ def prev_bundle(cfg, token, orders):
     old_ids = [oid for oid, t in done.items()
                if oid not in today_ids and str(t)[:19] >= cut and "취소" not in str(t) and rcv_name.get(oid) in names]
     if not old_ids:
-        return "", ""
+        return "", "", set()
     old = fetch_orders_by_ids(cfg, token, old_ids)
     by_key = {}
     for o in old:
         waits = [_SHIP_WAIT[i["order_status"]] for i in o.get("items") or [] if i.get("order_status") in _SHIP_WAIT]
         if waits:
             by_key.setdefault(_rcv_key(o), []).append((o, waits[0]))
-    lines, copies = [], []
+    lines, copies, prev_ids = [], [], set()
     seen = set()
     for o in orders:
         k = _rcv_key(o)
@@ -1066,10 +1066,11 @@ def prev_bundle(cfg, token, orders):
             day = str(done.get(oo["order_id"], ""))[5:10].replace("-", "/")
             lines.append(f"{name} / 오늘 {', '.join(new_ids)} ↔ 이전 {oo['order_id']} ({day} · {st})")
         allids = [oo["order_id"] for oo, _ in olds] + new_ids
+        prev_ids.update(new_ids)
         copies.append(f"{name} / {len(allids)}건 묶음 / " + " / ".join(allids))
     if lines:
         log.info(f"[이전 주문 묶음] {len(copies)}명: " + ", ".join(c.split(' / ')[0] for c in copies))
-    return "\n".join(lines), "\n".join(copies)
+    return "\n".join(lines), "\n".join(copies), prev_ids
 
 
 def make_courier(cfg, token, ids, create=True, progress=None):
@@ -1123,7 +1124,10 @@ def make_courier(cfg, token, ids, create=True, progress=None):
     texts["중요 배송메세지 확인"] = msg_lines(a)
     texts["수제 제작 상품 확인"], texts["수제 제작 상품 확인|복사"] = handmade_lines(orders)
     try:
-        texts[PREV_BUNDLE], texts[PREV_BUNDLE + "|복사"] = prev_bundle(cfg, token, orders)
+        texts[PREV_BUNDLE], texts[PREV_BUNDLE + "|복사"], prev_ids = prev_bundle(cfg, token, orders)
+        for r in rows:                                 # 라벨 이름 칸 하늘색 (이전 주문과 묶음 가능)
+            if str(r.get("주문번호")) in prev_ids:
+                r["_prev"] = True
     except AuthError:
         raise
     except Exception as e:
