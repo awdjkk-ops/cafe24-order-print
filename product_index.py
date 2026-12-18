@@ -4,10 +4,11 @@
 - 하루 최대 2번(관리 탭에서 시각 지정, 기본 15:40) 카페24 상품 전체의 번호·상품명·판매 여부를 PC에 저장
 - 카페24 상품과 연결 안 된 마켓 주문(쿠팡·스마트스토어 등)의 상품명에서 코드를 찾아 카페24 상품을 고름
   ① 맨 앞 코드 'SG326-…'  → 예전 규칙 그대로 (코드 정확히 같음·단종 아님·판매 중·가장 최근, 0 개수만 다른 코드도)
-  ② 맨 끝 코드 '… SV227 (1개)'  → 코드가 낱말로 들어 있는 카페24 상품 중 특징 낱말 1개 이상 겹침
-  ③ 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개) → 특징 낱말 2개 이상 겹침
+  ② 맨 끝 코드 '… SV227 (1개)'  → 코드가 낱말로 들어 있는 카페24 상품 중 특징 조각 2개 이상 겹침
+  ③ 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개) → 특징 조각 4개 이상 겹침
   - 코드 비교는 대소문자와 '-'를 무시 (CL-100 = CL100)
-  - 흔한 낱말(전체 상품의 2% 넘게 나오는 말)은 비교에서 뺌
+  - 상품명 비교는 한글을 두 글자 조각으로 잘라서 (띄어쓰기가 달라도: 고정볼커버 ↔ 고정볼가림 커버)
+  - 흔한 조각(전체 상품의 2% 넘게 나오는 것: 골드·도금·실버·비즈 등)은 비교에서 뺌
   - 애매하면(동점) 사진 없이 빈칸 → 잘못된 사진보다 빈칸이 안전
 - 목록이 없거나 그 코드가 목록에 없으면(오늘 올린 새 상품) 카페24에 바로 물어봄
 """
@@ -28,7 +29,7 @@ WINDOW_MIN = 30                      # 지정 시각이 지나고 30분 안에�
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,6}-?\d{1,6})(?![A-Za-z0-9])")
 TAIL_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,6}-?\d{1,6})\s*(?:[\(\[][^\)\]]*[\)\]]\s*)?$")
 WORD_RE = re.compile(r"[가-힣A-Za-z][가-힣A-Za-z0-9]+")
-ALWAYS_COMMON = {"비즈메이커", "beadsmaker"}
+ALWAYS_COMMON = {"비즈", "즈메", "메이", "이커", "beadsmaker"}     # '비즈메이커' 조각
 _LOCK = threading.Lock()
 _IDX = {"mtime": None, "idx": None}
 
@@ -138,7 +139,18 @@ def mark_slot(key):
 
 # ---------------------------------------------------------------- 찾기
 def _words(name):
-    return {w.lower() for w in WORD_RE.findall(str(name or "")) if not TOKEN_RE.fullmatch(w)}
+    """비교용 조각: 한글은 두 글자씩(띄어쓰기 무관), 영문 낱말은 통째로 (코드처럼 생긴 말은 뺌)"""
+    out = set()
+    for w in WORD_RE.findall(str(name or "")):
+        if TOKEN_RE.fullmatch(w):
+            continue
+        for run in re.findall(r"[가-힣]+", w):
+            if len(run) == 1:
+                continue
+            out.update(run[i:i + 2] for i in range(len(run) - 1))
+        for en in re.findall(r"[A-Za-z]{2,}", w):
+            out.add(en.lower())
+    return out
 
 
 def _load_index():
@@ -186,7 +198,7 @@ def _feature(name, common):
 
 
 def _choose(cands, code_n, order_name, need, common):
-    """특징 낱말이 need개 이상 겹치는 후보 중: 코드로 시작하는 상품 우선 → 겹침 많은 순. 동점이면 None"""
+    """특징 조각이 need개 이상 겹치는 후보 중: 코드로 시작하는 상품 우선 → 겹침 많은 순. 동점이면 'TIE'"""
     fw = _feature(order_name, common)
     scored = []
     for p in cands:
@@ -259,7 +271,7 @@ def find_extra(cfg, token, order_name):
     idx = _load_index()
     common = idx["common"] if idx else ALWAYS_COMMON
     for kind, code in code_candidates(order_name):
-        need = 2 if kind == "mid" else 1
+        need = 4 if kind == "mid" else 2
         cn = norm(code)
         cands = list(idx["tok"].get(cn, [])) if idx else []
         src = "목록"
@@ -274,7 +286,7 @@ def find_extra(cfg, token, order_name):
             return None, "tie"
         if p:
             op.log.info(f"[사진] 상품명 {label} 코드 {code} → 카페24 상품 {p['product_no']} "
-                        f"({str(p['product_name'])[:30]}) · 겹친 낱말 {ov} · {src}")
+                        f"({str(p['product_name'])[:30]}) · 겹친 조각 {ov} · {src}")
             return str(p["product_no"]), ""
         op.log.info(f"[사진] 상품명 {label} 코드 {code}: 코드는 있지만 상품명이 달라 사진 안 넣음 ({str(order_name)[:40]})")
     return None, "none"
