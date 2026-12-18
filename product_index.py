@@ -4,8 +4,9 @@
 - 하루 최대 2번(관리 탭에서 시각 지정, 기본 15:40) 카페24 상품 전체의 번호·상품명·판매 여부를 PC에 저장
 - 카페24 상품과 연결 안 된 마켓 주문(쿠팡·스마트스토어 등)의 상품명에서 코드를 찾아 카페24 상품을 고름
   ① 맨 앞 코드 'SG326-…'  → 예전 규칙 그대로 (코드 정확히 같음·단종 아님·판매 중·가장 최근, 0 개수만 다른 코드도)
-  ② 맨 끝 코드 '… SV227 (1개)'  → 코드가 낱말로 들어 있는 카페24 상품 중 특징 조각 2개 이상 겹침
-  ③ 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개) → 특징 조각 4개 이상 겹침
+  ② 맨 끝 코드 '… SV227 (1개)'  → 코드가 들어 있는 카페24 상품 중 특징 조각이
+     카페24 상품명이 그 코드로 시작하면 1개, 중간에만 있으면 2개 이상 겹침
+  ③ 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개) → 같은 식으로 3개 / 4개 이상
   - 코드 비교는 대소문자와 '-'를 무시 (CL-100 = CL100)
   - 상품명 비교는 한글을 두 글자 조각으로 잘라서 (띄어쓰기가 달라도: 고정볼커버 ↔ 고정볼가림 커버)
   - 흔한 조각(전체 상품의 2% 넘게 나오는 것: 골드·도금·실버·비즈 등)은 비교에서 뺌
@@ -29,7 +30,7 @@ WINDOW_MIN = 30                      # 지정 시각이 지나고 30분 안에�
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,6}-?\d{1,6})(?![A-Za-z0-9])")
 TAIL_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,6}-?\d{1,6})\s*(?:[\(\[][^\)\]]*[\)\]]\s*)?$")
 WORD_RE = re.compile(r"[가-힣A-Za-z][가-힣A-Za-z0-9]+")
-ALWAYS_COMMON = {"비즈", "즈메", "메이", "이커", "beadsmaker"}     # '비즈메이커' 조각
+ALWAYS_COMMON = {"비즈", "즈메", "메이", "이커", "beadsmaker", "mm", "cm"}     # '비즈메이커' 조각, 단위만
 _LOCK = threading.Lock()
 _IDX = {"mtime": None, "idx": None}
 
@@ -138,10 +139,17 @@ def mark_slot(key):
 
 
 # ---------------------------------------------------------------- 찾기
+SIZE_RE = re.compile(r"(?<![0-9.])(\d+(?:\.\d+)?(?:\s*[x×*~-]\s*\d+(?:\.\d+)?)*)\s*(mm|cm|m)(?![a-z])", re.I)
+
+
 def _words(name):
-    """비교용 조각: 한글은 두 글자씩(띄어쓰기 무관), 영문 낱말은 통째로 (코드처럼 생긴 말은 뺌)"""
+    """비교용 조각: 한글은 두 글자씩(띄어쓰기 무관), 영문 낱말은 통째로, 크기는 '3x5mm'처럼 통째로 (코드처럼 생긴 말·mm 단위만은 뺌)"""
     out = set()
-    for w in WORD_RE.findall(str(name or "")):
+    name = str(name or "")
+    for num, unit in SIZE_RE.findall(name):
+        out.add(re.sub(r"\s+", "", num).replace("×", "x").replace("*", "x") + unit.lower())
+    name = SIZE_RE.sub(" ", name)
+    for w in WORD_RE.findall(name):
         if TOKEN_RE.fullmatch(w):
             continue
         for run in re.findall(r"[가-힣]+", w):
@@ -198,17 +206,18 @@ def _feature(name, common):
 
 
 def _choose(cands, code_n, order_name, need, common):
-    """특징 조각이 need개 이상 겹치는 후보 중: 코드로 시작하는 상품 우선 → 겹침 많은 순. 동점이면 'TIE'"""
+    """특징 조각이 기준 이상 겹치는 후보 중: 코드로 시작하는 상품 우선 → 겹침 많은 순. 동점이면 'TIE'
+    need = (코드로 시작하는 카페24 상품일 때 기준, 코드가 중간에 있는 카페24 상품일 때 기준)"""
     fw = _feature(order_name, common)
     scored = []
     for p in cands:
         if not _ok(p):
             continue
         ov = len(fw & _feature(p["product_name"], common))
-        if ov < need:
-            continue
         starts = norm(op.product_code(p["product_name"]) or "") == code_n or \
             norm(str(p["product_name"]).split("-")[0]) == code_n
+        if ov < (need[0] if starts else need[1]):
+            continue
         scored.append((starts, ov, p))
     if not scored:
         return None, 0
@@ -271,7 +280,8 @@ def find_extra(cfg, token, order_name):
     idx = _load_index()
     common = idx["common"] if idx else ALWAYS_COMMON
     for kind, code in code_candidates(order_name):
-        need = 4 if kind == "mid" else 2
+        # 카페24 상품명이 그 코드로 '시작'하면 이미 강한 표시라 기준을 낮게, 중간에만 있으면 높게
+        need = (3, 4) if kind == "mid" else (1, 2)
         cn = norm(code)
         cands = list(idx["tok"].get(cn, [])) if idx else []
         src = "목록"
