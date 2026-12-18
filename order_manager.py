@@ -120,6 +120,55 @@ class App(tk.Tk):
             op.log.warning(f"정리 중 오류: {e}")
         self.refresh_all()
         self.after(1500, self.check_update)          # 켜자마자 새 버전 확인
+        self.after(60000, self._plist_tick)          # 상품 목록 받기 (관리 탭에서 정한 시각, 창을 켤 때는 안 받음)
+
+    # ================================================================ 상품 목록 (사진 찾기용)
+    def _plist_tick(self):
+        """1분마다: 지정 시각이 됐고 출력 중이 아니면 뒤에서 상품 목록 받기 (출력 중이면 끝날 때까지 미룸)"""
+        try:
+            import product_index as PI
+            key = PI.due_slot(self.cfg)
+            if key and not self.busy and not op.another_running() and not getattr(self, "_plist_running", False):
+                self.plist_download(key)
+        except Exception as e:
+            op.log.warning(f"[상품 목록] 예약 확인 오류: {e}")
+        self.after(60000, self._plist_tick)
+
+    def plist_download(self, key=None, manual=False):
+        import threading
+        import product_index as PI
+        if getattr(self, "_plist_running", False):
+            if manual:
+                messagebox.showinfo("상품 목록", "이미 받는 중입니다.")
+            return
+        self._plist_running = True
+        cfg = self.cfg
+
+        def work():
+            try:
+                n = PI.download(cfg)
+                if key:
+                    PI.mark_slot(key)
+                self.after(0, lambda: self._plist_done(n, None, manual))
+            except Exception as e:
+                op.log.warning(f"[상품 목록] 받기 실패 (있던 목록 그대로 씀): {e}")
+                if key:
+                    PI.mark_slot(key)                      # 실패해도 그 시각은 한 번만 시도
+                self.after(0, lambda e=e: self._plist_done(0, e, manual))
+        threading.Thread(target=work, daemon=True).start()
+        adm = getattr(self, "admin_tab", None)
+        if adm is not None and hasattr(adm, "plist_show"):
+            adm.plist_show("받는 중… (출력은 그대로 하셔도 됩니다)")
+
+    def _plist_done(self, n, err, manual):
+        self._plist_running = False
+        adm = getattr(self, "admin_tab", None)
+        if adm is not None and hasattr(adm, "plist_show"):
+            adm.plist_show()
+        if err and manual:
+            messagebox.showwarning("상품 목록", f"받지 못했습니다. 있던 목록을 그대로 씁니다.\n\n{err}")
+        elif manual:
+            self.flash(f"상품 목록을 새로 받았습니다 (상품 {n}개).")
 
     # ================================================================ 업데이트
     def check_update(self, manual=False):

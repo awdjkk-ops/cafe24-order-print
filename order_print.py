@@ -1321,6 +1321,17 @@ def resolve_codes(cfg, token, codes):
     return out
 
 
+def _clear_code_misses_once():
+    """v1.0.37: 새 찾기 방식이 생겨서 예전에 '못 찾음'으로 기억한 코드는 한 번 지움 (찾은 연결은 그대로)"""
+    cache = read_json(CODE_MAP_FILE, {})
+    if cache.get("_v37"):
+        return
+    cache = {k: v for k, v in cache.items() if isinstance(v, dict) and v.get("no")}
+    cache["_v37"] = {"t": time.time()}
+    CODE_MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    write_json(CODE_MAP_FILE, cache)
+
+
 def fetch_images(cfg, token, orders):
     """상품번호별 사진 파일 경로. 사진이 없거나 끝내 실패하면 빠짐 → 주문서에서 빈칸.
     카페24 상품과 연결 안 된 주문(쿠팡 등)은 상품명 앞 코드로 카페24 상품을 찾아 그 사진을 씀 (item['_img_no'])"""
@@ -1330,19 +1341,47 @@ def fetch_images(cfg, token, orders):
         except (TypeError, ValueError):
             return False
     loose = [i for o in orders for i in o["items"] if not valid(i.get("product_no"))]
-    codes = {product_code(i.get("product_name") or i.get("product_name_default")) for i in loose} - {None}
-    if codes:
+    import product_index as PI
+    _clear_code_misses_once()
+    iname = lambda i: i.get("product_name") or i.get("product_name_default")
+    # ① 맨 앞 코드: 저장한 상품 목록에서 예전 규칙 그대로 → 목록에 없으면 예전처럼 카페24에 물어봄
+    ask = set()
+    for i in loose:
+        fc = product_code(iname(i))
+        if fc:
+            no = PI.front_from_list(fc)
+            if no:
+                i["_img_no"] = no
+            else:
+                ask.add(fc)
+    if ask:
         try:
-            cmap = resolve_codes(cfg, token, codes)
+            cmap = resolve_codes(cfg, token, ask)
         except AuthError:
             raise
         except Exception as e:
             log.warning(f"상품코드로 사진 찾기 실패(사진 없이 출력): {e}")
             cmap = {}
         for i in loose:
-            no = cmap.get(product_code(i.get("product_name") or i.get("product_name_default")))
+            no = cmap.get(product_code(iname(i))) if not i.get("_img_no") else None
             if no:
                 i["_img_no"] = no
+    # ② 그래도 없으면 상품명 앞·뒤·중간 코드 + 상품명 낱말 비교 (애매하면 빈칸)
+    done = {}
+    for i in loose:
+        if i.get("_img_no"):
+            continue
+        nm = str(iname(i) or "")
+        if nm not in done:
+            try:
+                done[nm] = PI.find_extra(cfg, token, nm)[0]
+            except AuthError:
+                raise
+            except Exception as e:
+                log.warning(f"[사진] 상품명 코드로 찾기 실패(사진 없이 출력): {e}")
+                done[nm] = None
+        if done[nm]:
+            i["_img_no"] = done[nm]
     nos = sorted({str(i.get("product_no")) for o in orders for i in o["items"] if valid(i.get("product_no"))}
                  | {i["_img_no"] for i in loose if i.get("_img_no")})
     failed = read_json(FAILED_IMG_FILE, {})

@@ -9,6 +9,7 @@ from tkinter import ttk, messagebox
 
 import courier as C
 import data_backup as DB
+import product_index as PI
 import order_print as op
 import print_schedule as sch
 from gui_schedule import hint
@@ -165,6 +166,29 @@ class AdminTab(ttk.Frame):
                 "넣은 주문 기록은 합쳐서 다시 출력되거나 송장이 겹치지 않게 하고, 카페24 인증은 지금 PC 것을 그대로 씁니다. "
                 "되돌린 뒤에는 프로그램을 다시 켭니다.", row=3, column=0, columnspan=2, sticky="w", pady=(4, 0), wrap=560)
         self.bk_show()
+
+        # 2-5. 상품 목록 (주문서 사진 찾기용)
+        f = ttk.LabelFrame(left, text=" 상품 목록 저장 (주문서 사진 찾기용) ", padding=10)
+        f.grid(row=7, column=0, sticky="we", pady=(10, 0))
+        hint(f, "카페24 상품 전체의 번호·상품명을 이 PC에 저장해 두고, 카페24 상품과 연결 안 된 마켓 주문(쿠팡·스마트스토어 등)의 "
+                "상품명 코드(앞·뒤·중간)로 사진을 빠르게 찾습니다. 정한 시각에 뒤에서 받으며, 받는 중에도 출력은 그대로 됩니다"
+                "(출력 중이면 끝난 뒤 받음). 창을 켤 때는 받지 않습니다. 목록에 없는 새 상품은 카페24에 바로 물어봐서 찾습니다.",
+             row=0, column=0, columnspan=6, sticky="w", pady=(0, 6), wrap=560)
+        st = PI.settings(self.app.cfg)
+        self.pl_on = tk.BooleanVar(value=st["on"])
+        ttk.Checkbutton(f, text="정한 시각에 자동으로 받기", variable=self.pl_on).grid(row=1, column=0, columnspan=6, sticky="w")
+        ttk.Label(f, text="시각 1").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.pl_t1 = ttk.Entry(f, width=7); self.pl_t1.grid(row=2, column=1, sticky="w", padx=(4, 12), pady=(6, 0))
+        ttk.Label(f, text="시각 2 (비워도 됨)").grid(row=2, column=2, sticky="w", pady=(6, 0))
+        self.pl_t2 = ttk.Entry(f, width=7); self.pl_t2.grid(row=2, column=3, sticky="w", padx=(4, 12), pady=(6, 0))
+        self.pl_t1.insert(0, st["times"][0]); self.pl_t2.insert(0, st["times"][1])
+        ttk.Button(f, text="저장", command=self.plist_save).grid(row=2, column=4, sticky="w", pady=(6, 0))
+        ttk.Button(f, text="상품 목록 지금 새로 받기", command=lambda: self.app.plist_download(manual=True)).grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.pl_lb = ttk.Label(f, text="", style="Hint.TLabel"); self.pl_lb.grid(row=4, column=0, columnspan=6, sticky="w", pady=(6, 0))
+        hint(f, "시각은 24시간제(예: 15:40). 그 시각부터 30분 안에 이 창이 켜져 있으면 받습니다.", row=5, column=0,
+             columnspan=6, sticky="w", pady=(2, 0), wrap=560)
+        self.plist_show()
 
         # 3. 저장 공간
         f = ttk.LabelFrame(right, text=" 저장 공간 ", padding=10); f.grid(row=0, column=0, sticky="we")
@@ -409,6 +433,39 @@ class AdminTab(ttk.Frame):
             messagebox.showinfo("제외 목록 가져오기", "파일에서 문구를 찾지 못했습니다.")
             return
         ExcludeImport(self, rows, source=os.path.basename(path))
+
+    # ---------------------------------------------------------------- 상품 목록
+    def plist_show(self, busy_text=None):
+        if not hasattr(self, "pl_lb"):
+            return
+        if busy_text:
+            self.pl_lb.configure(text=busy_text)
+            return
+        i = PI.info()
+        st = PI.settings(self.app.cfg)
+        when = " · ".join(t for t in st["times"] if PI.valid_time(t)) or "시각 없음"
+        state = f"자동: 켜짐 ({when})" if st["on"] else "자동: 꺼짐"
+        if i:
+            self.pl_lb.configure(text=f"마지막으로 받은 때: {str(i['t']).replace('T', ' ')[:16]} · 상품 {i['n']:,}개 · {state}")
+        else:
+            self.pl_lb.configure(text=f"아직 받은 목록 없음 (없어도 사진은 예전처럼 카페24에 물어봐서 찾음) · {state}")
+
+    def plist_save(self):
+        t1, t2 = self.pl_t1.get().strip(), self.pl_t2.get().strip()
+        bad = [t for t in (t1, t2) if t and not PI.valid_time(t)]
+        if bad:
+            messagebox.showwarning("상품 목록", f"시각은 15:40처럼 적어 주세요: {', '.join(bad)}")
+            return
+        if self.pl_on.get() and not (t1 or t2):
+            messagebox.showwarning("상품 목록", "자동으로 받으려면 시각을 하나 이상 적어 주세요.")
+            return
+        cfg = op.read_json(op.CONFIG_FILE, {})
+        cfg["plist_on"] = bool(self.pl_on.get())
+        cfg["plist_times"] = [t1, t2]
+        op.write_json(op.CONFIG_FILE, cfg)
+        self.app.cfg = op.load_config()
+        self.plist_show()
+        self.app.flash("상품 목록 받는 시각을 저장했습니다.")
 
     # ---------------------------------------------------------------- 데이터 백업
     def bk_show(self):
