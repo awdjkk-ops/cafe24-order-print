@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
-"""상품 목록 저장 + 상품명 코드로 카페24 상품 찾기 (주문서 사진용)
+"""상품 목록 저장 + 상품명·옵션 코드로 카페24 상품 찾기 (주문서 사진용)
 
 - 하루 최대 2번(관리 탭에서 시각 지정, 기본 15:40) 카페24 상품 전체의 번호·상품명·판매 여부를 PC에 저장
-- 카페24 상품과 연결 안 된 마켓 주문(쿠팡·스마트스토어 등)의 상품명에서 코드를 찾아 카페24 상품을 고름
-  ① 맨 앞 코드 'SG326-…'  → 예전 규칙 그대로 (코드 정확히 같음·단종 아님·판매 중·가장 최근, 0 개수만 다른 코드도)
-  ② 맨 끝 코드 '… SV227 (1개)'  → 코드가 들어 있는 카페24 상품 중 특징 조각이
-     카페24 상품명이 그 코드로 시작하면 1개, 중간에만 있으면 2개 이상 겹침
-  ③ 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개) → 같은 식으로 3개 / 4개 이상
-  - 코드 비교는 대소문자와 '-'를 무시 (CL-100 = CL100)
-  - 상품명 비교는 한글을 두 글자 조각으로 잘라서 (띄어쓰기가 달라도: 고정볼커버 ↔ 고정볼가림 커버)
-  - 흔한 조각(전체 상품의 2% 넘게 나오는 것: 골드·도금·실버·비즈 등)은 비교에서 뺌
-  - 애매하면(동점) 사진 없이 빈칸 → 잘못된 사진보다 빈칸이 안전
-- 목록이 없거나 그 코드가 목록에 없으면(오늘 올린 새 상품) 카페24에 바로 물어봄
+- 카페24 상품과 연결 안 된 마켓 주문(쿠팡·스마트스토어 등)의 사진을 코드로 찾음. 순서:
+  ⓪ 옵션 속 코드 (괄호 안 → 옵션 맨 끝 → 그 밖, 최대 2개) — 여러 상품을 옵션으로 묶은 상품용
+  ① 상품명 맨 앞 코드 'SG326-…' → 예전 규칙 그대로 (order_print.fetch_images)
+  ② 상품명 맨 끝 코드 '… SV227 (1개)'
+  ③ 상품명 중간 코드 (맨 끝에 코드가 없을 때, 뒤에서부터 최대 2개)
+- 코드는 '카페24 상품 목록에 실제로 있는 코드'만 인정 (글자 수 제한 없음: SV501, S-151, B-17, X-12, CL-100 …)
+  · 비교할 때 대소문자와 '-'는 무시, 숫자는 전부 같아야 함 (S-15 ≠ S-151)
+  · 카페24 상품명이 그 코드로 시작('SG326-…', 'S-151 시드비즈…')하는지에 따라 기준이 다름
+- 안전장치: 판매 중·단종 아님 + 상품명(+옵션)과 카페24 상품명의 조각 비교 (한글 두 글자 조각·크기·영문 낱말)
+  · 코드로 시작 + 모양이 분명한 코드(영문 2글자 이상, 또는 '-' 있음): 조각 1개 이상 (흔한 말 포함)
+  · 코드로 시작 + 영문 1글자 '-' 없음(S151·S925 등): 흔한 말 뺀 특징 조각 3개 이상
+  · 코드가 카페24 상품명 중간에만 있음: 특징 조각 2개 이상
+  · 상품명 중간 코드(③)는 각 기준 +1~2 더 엄격
+  · 흔한 말 = 전체 상품의 2% 넘게 나오는 조각 (+ 비즈메이커, mm). 애매하면(동점) 빈칸 — 잘못된 사진보다 안전
+- 목록이 없거나 목록에 없는 코드(오늘 올린 새 상품)는 카페24에 바로 물어봄 (모양이 분명한 코드만, 상품당 최대 2개, 하루 기억)
 """
 import datetime as dt
 import json
@@ -184,17 +189,31 @@ def _load_index():
         fc = op.product_code(name)
         if fc:
             front.setdefault(fc, []).append(p)
-        for t in set(norm(x) for x in TOKEN_RE.findall(name)):
+        for t in set(norm(x) for x in TOKEN_RE.findall(name)) | ({norm(fc)} if fc else set()):
             tok.setdefault(t, []).append(p)
-        if fc:
-            tok.setdefault(norm(fc), [])
-            if p not in tok[norm(fc)]:
-                tok[norm(fc)].append(p)
     limit = max(20, int(len(prods) * 0.02))
     common = {w for w, n in freq.items() if n > limit} | ALWAYS_COMMON
     idx = {"front": front, "tok": tok, "common": common, "n": len(prods)}
     _IDX.update(mtime=mt, idx=idx)
     return idx
+
+
+LEAD_RE = re.compile(r"^\s*([A-Za-z]{1,6}-?\d{1,6})(?=[\s\-_(\[]|$)")
+
+
+def lead(name):
+    """카페24 상품명의 맨 앞 코드: 'SG326-…' → SG326, 'S-151 시드비즈…' → S-151, 'CL-100-…' → CL-100"""
+    fc = op.product_code(name)
+    m = LEAD_RE.match(str(name or ""))
+    if m and (not fc or len(norm(m.group(1))) > len(norm(fc))):
+        return m.group(1)
+    return fc
+
+
+def strong(code):
+    """모양이 분명한 코드: 영문 2글자 이상, 또는 '-'가 있음 (S925·A1·M10 같은 표기와 구분)"""
+    c = str(code or "")
+    return "-" in c or len(re.match(r"[A-Za-z]*", c).group(0)) >= 2
 
 
 def _ok(p):
@@ -205,33 +224,62 @@ def _feature(name, common):
     return _words(name) - common
 
 
-def _choose(cands, code_n, order_name, need, common):
-    """특징 조각이 기준 이상 겹치는 후보 중: 코드로 시작하는 상품 우선 → 겹침 많은 순. 동점이면 'TIE'
-    need = (코드로 시작하는 카페24 상품일 때 기준, 코드가 중간에 있는 카페24 상품일 때 기준)"""
-    fw = _feature(order_name, common)
+def _choose(cands, code, text, kind, common):
+    """기준을 넘는 후보 중: 코드로 시작하는 상품 우선 → 특징 조각 많은 순 → 전체 조각 많은 순. 동점이면 'TIE'"""
+    cn = norm(code)
+    allw = _words(text) - ALWAYS_COMMON
+    feat = allw - common
+    extra = 1 if kind == "mid" else 0
     scored = []
     for p in cands:
         if not _ok(p):
             continue
-        ov = len(fw & _feature(p["product_name"], common))
-        starts = norm(op.product_code(p["product_name"]) or "") == code_n or \
-            norm(str(p["product_name"]).split("-")[0]) == code_n
-        if ov < (need[0] if starts else need[1]):
-            continue
-        scored.append((starts, ov, p))
+        pw = _words(p["product_name"]) - ALWAYS_COMMON
+        ov_all, ov_feat = len(allw & pw), len(feat & (pw - common))
+        starts = norm(lead(p["product_name"]) or "") == cn
+        if starts and strong(code):
+            ok = ov_all >= 1 + extra if not extra else ov_feat >= 2
+        elif starts:                                     # S925·A1처럼 표기와 헷갈리는 모양 → 더 엄격
+            ok = ov_feat >= 3 + extra
+        else:
+            ok = ov_feat >= 2 + 2 * extra
+        if ok:
+            scored.append((starts, ov_feat, ov_all, p))
     if not scored:
         return None, 0
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    if len(scored) > 1 and scored[0][:2] == scored[1][:2]:
+    scored.sort(key=lambda x: x[:3], reverse=True)
+    if len(scored) > 1 and scored[0][:3] == scored[1][:3]:
         return "TIE", scored[0][1]
-    return scored[0][2], scored[0][1]
+    return scored[0][3], scored[0][1]
+
+
+PAREN_RE = re.compile(r"[\(\[]\s*([A-Za-z]{1,6}-?\d{1,6})\s*[\)\]]")
+
+
+def option_candidates(option):
+    """옵션 속 코드: 괄호 안 → 옵션 맨 끝 → 그 밖 (최대 2개)"""
+    opt = str(option or "")
+    out, seen = [], set()
+
+    def add(c):
+        if c and norm(c) not in seen and len(out) < 2:
+            out.append(("option", c)); seen.add(norm(c))
+    for c in PAREN_RE.findall(opt):
+        add(c)
+    for part in re.split(r",|/", opt):
+        m = TAIL_RE.search(part.strip())
+        if m:
+            add(m.group(1))
+    for c in reversed(TOKEN_RE.findall(opt)):
+        add(c)
+    return out
 
 
 def code_candidates(order_name):
-    """(종류, 코드) 목록 — 맨 앞 → 맨 끝 → 중간(뒤에서부터 최대 2개)"""
+    """상품명 속 코드 (종류, 코드) — 맨 앞 → 맨 끝 → 중간(뒤에서부터 최대 2개)"""
     name = str(order_name or "")
     out, seen = [], set()
-    fc = op.product_code(name)
+    fc = lead(name)
     if fc:
         out.append(("front", fc)); seen.add(norm(fc))
     m = TAIL_RE.search(name)
@@ -265,7 +313,7 @@ def _live_cands(cfg, token, code):
             return []
         for p in data.get("products", []):
             toks = {norm(x) for x in TOKEN_RE.findall(str(p.get("product_name")))} | \
-                {norm(op.product_code(p.get("product_name")) or "")}
+                {norm(lead(p.get("product_name")) or "")}
             if norm(code) in toks and all(c["product_no"] != p["product_no"] for c in cands):
                 cands.append({"product_no": p["product_no"], "product_name": p.get("product_name"),
                               "selling": p.get("selling")})
@@ -275,30 +323,41 @@ def _live_cands(cfg, token, code):
     return cands
 
 
-def find_extra(cfg, token, order_name):
-    """맨 앞 코드 규칙으로 못 찾은 상품명 → (카페24 상품번호, 설명) 또는 (None, 이유)"""
+LABEL = {"option": "옵션", "front": "앞", "tail": "뒤쪽", "mid": "중간"}
+
+
+def find_extra(cfg, token, order_name, option="", stage="all"):
+    """코드로 카페24 상품 찾기 → (상품번호, '') 또는 (None, 이유)
+    stage: 'option' 옵션 코드만 / 'name' 상품명 코드만 / 'all' 둘 다 (옵션 먼저)"""
     idx = _load_index()
-    common = idx["common"] if idx else ALWAYS_COMMON
-    for kind, code in code_candidates(order_name):
-        # 카페24 상품명이 그 코드로 '시작'하면 이미 강한 표시라 기준을 낮게, 중간에만 있으면 높게
-        need = (3, 4) if kind == "mid" else (1, 2)
+    common = idx["common"] if idx else set()
+    text = f"{order_name} {option}"
+    cands_list = []
+    if stage in ("option", "all"):
+        cands_list += option_candidates(option)
+    if stage in ("name", "all"):
+        cands_list += code_candidates(order_name)
+    asked = 0
+    for kind, code in cands_list:
         cn = norm(code)
         cands = list(idx["tok"].get(cn, [])) if idx else []
         src = "목록"
         if not cands:
+            if not strong(code) or asked >= 2:            # 바로 물어보기는 모양이 분명한 코드만, 최대 2개
+                continue
+            asked += 1
             cands, src = _live_cands(cfg, token, code), "바로 찾기"
         if not cands:
-            continue
-        p, ov = _choose(cands, cn, order_name, need, common)
-        label = {"front": "앞", "tail": "뒤쪽", "mid": "중간"}[kind]
+            continue                                     # 카페24에 없는 코드 → 코드가 아님
+        p, ov = _choose(cands, code, text, kind, common)
+        what = f"[사진] {LABEL[kind]} 코드 {code}"
         if p == "TIE":
-            op.log.info(f"[사진] 상품명 {label} 코드 {code}: 맞는 카페24 상품이 여러 개라 사진 안 넣음 ({str(order_name)[:40]})")
+            op.log.info(f"{what}: 맞는 카페24 상품이 여러 개라 사진 안 넣음 ({str(order_name)[:40]})")
             return None, "tie"
         if p:
-            op.log.info(f"[사진] 상품명 {label} 코드 {code} → 카페24 상품 {p['product_no']} "
-                        f"({str(p['product_name'])[:30]}) · 겹친 조각 {ov} · {src}")
+            op.log.info(f"{what} → 카페24 상품 {p['product_no']} ({str(p['product_name'])[:30]}) · 겹친 특징 {ov} · {src}")
             return str(p["product_no"]), ""
-        op.log.info(f"[사진] 상품명 {label} 코드 {code}: 코드는 있지만 상품명이 달라 사진 안 넣음 ({str(order_name)[:40]})")
+        op.log.info(f"{what}: 코드는 있지만 상품명이 달라 사진 안 넣음 ({str(order_name)[:40]})")
     return None, "none"
 
 

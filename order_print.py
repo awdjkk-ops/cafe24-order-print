@@ -1344,9 +1344,32 @@ def fetch_images(cfg, token, orders):
     import product_index as PI
     _clear_code_misses_once()
     iname = lambda i: i.get("product_name") or i.get("product_name_default")
+    import order_sheet as _OS
+    iopt = lambda i: _OS._option_text(i)
+    done = {}
+
+    def extra(i, stage):
+        key = (str(iname(i) or ""), iopt(i), stage)
+        if key not in done:
+            try:
+                done[key] = PI.find_extra(cfg, token, key[0], key[1], stage)[0]
+            except AuthError:
+                raise
+            except Exception as e:
+                log.warning(f"[사진] 코드로 찾기 실패(사진 없이 출력): {e}")
+                done[key] = None
+        return done[key]
+    # ⓪ 옵션 속 코드 먼저 (여러 상품을 옵션으로 묶은 상품: 옵션마다 실제 상품이 다름)
+    for i in loose:
+        if iopt(i):
+            no = extra(i, "option")
+            if no:
+                i["_img_no"] = no
     # ① 맨 앞 코드: 저장한 상품 목록에서 예전 규칙 그대로 → 목록에 없으면 예전처럼 카페24에 물어봄
     ask = set()
     for i in loose:
+        if i.get("_img_no"):
+            continue
         fc = product_code(iname(i))
         if fc:
             no = PI.front_from_list(fc)
@@ -1366,22 +1389,12 @@ def fetch_images(cfg, token, orders):
             no = cmap.get(product_code(iname(i))) if not i.get("_img_no") else None
             if no:
                 i["_img_no"] = no
-    # ② 그래도 없으면 상품명 앞·뒤·중간 코드 + 상품명 낱말 비교 (애매하면 빈칸)
-    done = {}
+    # ② 그래도 없으면 상품명 앞·뒤·중간 코드 + 상품명 조각 비교 (애매하면 빈칸)
     for i in loose:
-        if i.get("_img_no"):
-            continue
-        nm = str(iname(i) or "")
-        if nm not in done:
-            try:
-                done[nm] = PI.find_extra(cfg, token, nm)[0]
-            except AuthError:
-                raise
-            except Exception as e:
-                log.warning(f"[사진] 상품명 코드로 찾기 실패(사진 없이 출력): {e}")
-                done[nm] = None
-        if done[nm]:
-            i["_img_no"] = done[nm]
+        if not i.get("_img_no"):
+            no = extra(i, "name")
+            if no:
+                i["_img_no"] = no
     nos = sorted({str(i.get("product_no")) for o in orders for i in o["items"] if valid(i.get("product_no"))}
                  | {i["_img_no"] for i in loose if i.get("_img_no")})
     failed = read_json(FAILED_IMG_FILE, {})
