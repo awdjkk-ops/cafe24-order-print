@@ -621,9 +621,16 @@ def last_upload():
     return op.read_json(LOTTE_LAST, None)
 
 
-def bundle_panel(lines, orders, remaining, printed):
-    """배송 탭 '묶음배송 확인' 칸: 찍힌 상자 고객 중 아직 배송 안 된 주문(배송준비중·대기·보류)이 있는 고객
-    돌려줌: [{'name', 'entries': [{'order','text','tag'}], 'copy'}] (택배 탭 묶음배송 확인과 같은 복사 양식)"""
+def _ymd(s):
+    d = re.sub(r"\D", "", str(s or ""))
+    return d[:8] if len(d) >= 8 else ""
+
+
+def bundle_panel(lines, orders, remaining, printed, scan=None):
+    """배송 탭 '묶음배송 확인' 칸: 찍힌 상자 고객 중 **할 일이 남은** 고객만
+    - 표의 묶음 후보·송장 없는 주문·자체배송 줄 (아직 처리 전)
+    - 같은 고객의 아직 안 나간 주문 중 상자 송장 발행일 이전에 들어온 주문 (이후 주문은 다음 출고 때 나가므로 안 보임)
+    돌려줌: [{'name', 'entries': [{'order','mark','text','todo','tag'}], 'copy', 'rows', 'can_hide'}]"""
     printed = printed or {}
     out, seen_keys = [], set()
     groups = {}
@@ -637,46 +644,61 @@ def bundle_panel(lines, orders, remaining, printed):
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        entries, ids = [], []
+        box_day = ""
+        if scan:
+            box_day = max((scan["waybills"].get(ln["waybill"], {}).get("date", "") for ln in g if ln["role"] == "scan"),
+                          default="")
+        entries, ids, todo = [], [], 0
+        scanned = [orders.get(x["order"]) for x in g if x["role"] == "scan" and orders.get(x["order"])]
         for ln in g:
             if ln["kind"] == "extra" or ln["order"] in ids:
                 continue
-            pr = printed.get(ln["order"])
-            ptxt = f" · {mmdd(pr[0])} 출력" if pr else ""
             if ln["role"] == "scan":
-                if ln["kind"] == "shipped":
-                    text, tag = "이미 배송됨", "dim"
+                if ln["kind"] in ("shipped", "done"):
+                    e = ("✔", "배송됨" if ln["kind"] == "shipped" else "이번에 엑셀로 처리함", "", "dim")
+                elif ln["kind"] == "conflict":
+                    e = ("⚠", "아직 배송준비중", f"→ 자체배송(직접전달) 처리 · {ln['place']}", "hold")
+                    todo += 1
                 else:
-                    text, tag = f"송장 …{ln['waybill'][-4:]} 찍힘", "ok"
-                    if ln["kind"] == "claim":
-                        text += f" · {ln['status']}"
-                        tag = "warn"
+                    e = ("✔", "이번에 배송", "", "ok")
+            elif ln["kind"] == "done":
+                e = ("✔", "이번에 엑셀로 처리함", "", "dim")
             elif ln["kind"] == "bundle":
-                text, tag = f"송장 …{ln['own_wb'][-4:]} 안 찍힘{' · 다른 날 송장' if ln.get('other_day') else ''}{ptxt}", "warn"
+                e = ("⚠", f"송장 따로 있음(…{ln['own_wb'][-4:]}), 안 찍힘", "→ 상자에 같이 넣었으면 체크 유지", "warn")
+                todo += 1
             elif ln["kind"] == "nowb":
-                text, tag = f"송장 없음{ptxt or ' · 출력 기록 없음'}", "warn"
+                pr = printed.get(ln["order"])
+                e = ("⚠", "송장 없음" + (f" · {mmdd(pr[0])} 출력함" if pr else ""), "→ 같이 보냈는지 확인", "warn")
+                todo += 1
             elif ln["kind"] == "conflict":
-                text, tag = f"{ln['place']} · 같은 송장 불가 → 자체배송", "hold"
+                e = ("⚠", "아직 배송준비중", f"→ 자체배송(직접전달) 처리 · {ln['place']}", "hold")
+                todo += 1
             else:
-                text, tag = ln["note"] or ln["status"], "dim"
-            entries.append({"order": ln["order"], "text": text, "tag": tag})
+                continue
+            entries.append({"order": ln["order"], "mark": e[0], "text": e[1], "todo": e[2], "tag": e[3]})
             ids.append(ln["order"])
         for oid, o in remaining.items():
             if oid in ids or rkey(o) != key:
                 continue
-            sts = sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))
-            pr = printed.get(oid)
-            ptxt = f"{mmdd(pr[0])} 출력" if pr else ("출력 기록 없음" if printed else "출력 여부 모름")
-            scanned = [orders.get(x["order"]) for x in g if x["role"] == "scan" and orders.get(x["order"])]
+            od = _ymd(o.get("order_date"))
+            if box_day and od and od > box_day:
+                continue            # 상자가 나간 뒤 들어온 새 주문 → 다음 출고 때 나감
             if any(conflict(so, o) for so in scanned):
-                text, tag = f"{' · '.join(sts)} · {place_name(o)} — 같은 상자로 보냈으면 카페24에서 자체배송 처리", "hold"
+                e = ("⚠", "아직 배송준비중", f"→ 같이 보냈으면 자체배송(직접전달) 처리 · {place_name(o)}", "hold")
             else:
-                text, tag = f"{' · '.join(sts)} · 남은 주문 · {mmdd(o.get('order_date'))} 주문 · {ptxt}", "hold"
-            entries.append({"order": oid, "text": text, "tag": tag})
+                pr = printed.get(oid)
+                e = ("⚠", f"아직 배송준비중 · {mmdd(od)} 주문" + (f" · {mmdd(pr[0])} 출력함" if pr else ""),
+                     "→ 같이 보냈는지 확인", "warn")
+            entries.append({"order": oid, "mark": e[0], "text": e[1], "todo": e[2], "tag": e[3]})
             ids.append(oid)
-        if len(entries) >= 2:
-            name = ((base.get("receivers") or [{}])[0] or {}).get("name") or g[0]["name"]
-            out.append({"name": name, "entries": entries, "copy": f"{name} / {len(ids)}건 묶음 / " + " / ".join(ids)})
+            todo += 1
+        if not todo:
+            continue
+        name = ((base.get("receivers") or [{}])[0] or {}).get("name") or g[0]["name"]
+        scan_lns = [x for x in g if x["role"] == "scan"]
+        rows = sorted({r for x in scan_lns for r in (scan or {}).get("waybills", {}).get(x["waybill"], {}).get("rows", [])})
+        out.append({"name": name, "entries": entries, "copy": f"{name} / {len(ids)}건 묶음 / " + " / ".join(ids),
+                    "rows": rows, "can_hide": bool(rows) and all(x["kind"] in ("shipped", "extra") for x in scan_lns)})
     return out
 
 

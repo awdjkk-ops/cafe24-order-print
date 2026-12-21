@@ -110,7 +110,7 @@ class ShipTab(ttk.Frame):
         bp = ttk.LabelFrame(body, text=" 묶음배송 확인 ", padding=8, width=330, height=430)
         bp.grid(row=0, column=1, sticky="nsew", padx=(10, 0)); bp.grid_propagate(False)
         bp.columnconfigure(0, weight=1); bp.rowconfigure(1, weight=1)
-        ttk.Label(bp, text="찍힌 상자 고객 중 아직 배송 안 된 주문이 있는 고객", style="Hint.TLabel",
+        ttk.Label(bp, text="찍힌 상자 고객 중 같이 보냈어야 할 주문이 남은 고객 (할 일 있는 경우만 · 우클릭 → 확인함)", style="Hint.TLabel",
                   wraplength=300).grid(row=0, column=0, columnspan=2, sticky="w")
         self.bt = T.text_box(tk.Text(bp, width=20, height=10, wrap="word", font=T.f(10)))
         self.bt.grid(row=1, column=0, sticky="nsew", pady=(4, 4))
@@ -121,6 +121,8 @@ class ShipTab(ttk.Frame):
         self.bt.tag_configure("warn", foreground="#993C1D")
         self.bt.tag_configure("hold", foreground=PURPLE_INK)
         self.bt.tag_configure("dim", foreground="#777777")
+        self.bt.tag_configure("todo", foreground="#B3261E", lmargin1=34, lmargin2=34)
+        self.bt.bind("<Button-3>", self._bundle_menu)
         ttk.Button(bp, text="복사", command=self._copy_bundle).grid(row=2, column=0, sticky="w")
         self.bundle_copy = ""
 
@@ -273,7 +275,7 @@ class ShipTab(ttk.Frame):
                 remaining = S.fetch_remaining(cfg, token, days)
                 printed, old = S.load_printed(cfg)
             lines = S.plan(scan, orders, remaining, printed)
-            return {"scan": scan, "lines": lines, "n_lotte": len(lotte), "bundle": S.bundle_panel(lines, orders, remaining, printed),
+            return {"scan": scan, "lines": lines, "n_lotte": len(lotte), "bundle": S.bundle_panel(lines, orders, remaining, printed, scan),
                     "n_scan": len(scans), "header": header, "old_script": old}
         self.app.bg(work, self._loaded, "배송 시트·카페24 주문 확인 중...", progress=True)
 
@@ -429,16 +431,57 @@ class ShipTab(ttk.Frame):
         if not self.lines:
             t.insert("end", "[바코드 스캔 불러오기]를 누르면 여기에 보입니다.", "dim")
         elif not groups:
-            t.insert("end", "찍힌 상자 고객 중 아직 배송 안 된 주문이 있는 고객이 없습니다.", "dim")
+            t.insert("end", "확인할 고객 없음", "dim")
         copies = []
-        for g in groups:
-            t.insert("end", f"{g['name']} · {len(g['entries'])}건\n", "name")
+        for gi, g in enumerate(groups):
+            gt = f"grp{gi}"
+            t.insert("end", f"{g['name']}\n", ("name", gt))
             for e in g["entries"]:
-                t.insert("end", f"  {e['order']} · ")
-                t.insert("end", e["text"] + "\n", e["tag"])
+                t.insert("end", f"  {e['mark']} {e['order']}   ", (gt,))
+                t.insert("end", e["text"] + "\n", (e["tag"], gt))
+                if e.get("todo"):
+                    t.insert("end", e["todo"] + "\n", ("todo", gt))
             copies.append(g["copy"])
         t.configure(state="disabled")
         self.bundle_copy = "\n".join(copies)
+
+    def _bundle_menu(self, e):
+        idx = self.bt.index(f"@{e.x},{e.y}")
+        gi = next((int(tg[3:]) for tg in self.bt.tag_names(idx) if tg.startswith("grp")), None)
+        if gi is None or gi >= len(self.bundle or []):
+            return
+        g = self.bundle[gi]
+        m = tk.Menu(self, tearoff=0, font=T.f(10))
+        m.add_command(label=f"확인함 — {g['name']} 숨기기", command=lambda: self._hide_bundle(g))
+        m.add_command(label="이 고객 복사", command=lambda: self._copy(g["copy"], "묶음배송"))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _hide_bundle(self, g):
+        """처리 끝난 고객을 묶음 칸에서 숨김 — 찍힌 상자 스캔 줄에 기록해서 다른 PC에서도 안 나오게"""
+        if not g.get("can_hide"):
+            messagebox.showinfo("확인함", "찍힌 상자가 아직 배송 처리 전이라 지금은 숨길 수 없습니다.\n"
+                                         "엑셀을 올려 배송중이 된 뒤 다시 불러오면 숨길 수 있습니다.")
+            return
+        if not messagebox.askyesno("확인함", f"{g['name']} 고객을 묶음배송 확인 칸에서 숨길까요?\n\n"
+                                            "찍힌 상자는 이미 배송된 상자라, 배송 시트에 '배송 확인 (묶음 확인함)'을 적어 "
+                                            "다른 PC에서도 더 이상 나오지 않습니다."):
+            return
+        cfg, rows, text = self.app.cfg, list(g["rows"]), S.stamp("배송 확인 (묶음 확인함)")
+
+        def work():
+            try:
+                return ("ok", S.mark_rows(cfg, rows, text))
+            except Exception as ex:
+                return ("err", ex)
+
+        def done(r):
+            if r[0] != "ok":
+                messagebox.showerror("확인함", f"배송 시트에 적지 못해서 숨기지 않았습니다.\n\n{r[1]}")
+                return
+            self.bundle = [x for x in self.bundle if x is not g]
+            self._fill_bundle()
+            self.app.flash(f"{g['name']} 고객을 묶음배송 칸에서 숨겼습니다 (시트에 기록함).")
+        self.app.bg(work, done, "배송 시트에 적는 중...")
 
     def _copy_bundle(self):
         if not self.bundle_copy:
