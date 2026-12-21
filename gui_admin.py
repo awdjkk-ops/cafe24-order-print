@@ -653,10 +653,17 @@ class AdminTab(ttk.Frame):
 
         def done(r):
             miss = [n for n, k in (("롯데택배", "lotte"), ("바코드스캔", "scan")) if not r.get(k)]
+            ver = int(r.get("version") or 0)
             if miss:
                 self.ship_lb.configure(text=f"연결됨 · 하지만 탭이 없습니다: {', '.join(miss)} (탭 이름 확인)", foreground="#C62828")
+            elif ver < 4:
+                self.ship_lb.configure(text=f"연결됨 · Apps Script가 예전 버전(v{ver})입니다 → 새 코드를 붙여넣고 '새 버전'으로 배포해 주세요",
+                                       foreground="#B25B00")
+            elif not r.get("cleanup"):
+                self.ship_lb.configure(text="연결됨 · 탭 확인 · 매달 자동 정리가 꺼져 있음 → Apps Script에서 setupAutoCleanup 한 번 실행",
+                                       foreground="#B25B00")
             else:
-                self.ship_lb.configure(text="연결됨 · 롯데택배·바코드스캔 탭 확인", foreground="#1B7F3B")
+                self.ship_lb.configure(text="연결됨 · 롯데택배·바코드스캔 탭 확인 · 매달 자동 정리 켜짐", foreground="#1B7F3B")
         self.app.bg(work, done, "배송 시트 확인 중...")
 
     def test_sheet(self):

@@ -40,12 +40,15 @@ class ShipTab(ttk.Frame):
         self._enable_dnd([drop, self.drop_lb, self.drop_sub])
         self._show_last_upload()
 
-        top = ttk.LabelFrame(self, text=" 배송 처리 (바코드로 찍은 송장 → 카페24) ", padding=10)
-        top.grid(row=1, column=0, sticky="we")
+        r1 = ttk.Frame(self, style="Page.TFrame"); r1.grid(row=1, column=0, sticky="we")
+        r1.columnconfigure(0, weight=1)
+        top = ttk.LabelFrame(r1, text=" 배송 처리 (바코드로 찍은 송장 → 카페24) ", padding=10)
+        top.grid(row=0, column=0, sticky="nswe")
+        self._count_box(r1)
         hint(top, "배송 시트의 '롯데택배' 탭(위 칸에 끌어다 놓거나 직접 붙여넣기)과 '바코드스캔' 탭(A칸에 찍은 송장)을 읽어, "
                   "찍힌 상자의 카페24 주문 중 '배송준비중' 품목만 배송 처리합니다. 처리가 끝난 스캔 줄은 B칸에 결과가 적혀 "
                   "다음부터 나오지 않습니다. 두 PC에서 함께 써도 이미 배송된 주문은 건너뜁니다.",
-             row=0, column=0, columnspan=6, sticky="w", pady=(0, 8), wrap=900)
+             row=0, column=0, columnspan=6, sticky="w", pady=(0, 8), wrap=560)
         ttk.Label(top, text="롯데 자료 읽을 기간: 최근").grid(row=1, column=0, sticky="w")
         self.days = tk.StringVar(value=str((app.cfg or {}).get("ship_days", 5)))
         sp = ttk.Spinbox(top, from_=5, to=30, increment=1, width=4, textvariable=self.days, state="readonly",
@@ -53,9 +56,9 @@ class ShipTab(ttk.Frame):
         sp.grid(row=1, column=1, sticky="w", padx=(4, 2))
         ttk.Label(top, text="일 (5~30일, 오래된 상자를 찍었으면 늘려 주세요)").grid(row=1, column=2, sticky="w")
         ttk.Button(top, text="바코드 스캔 불러오기", style="Accent.TButton", command=self.load).grid(
-            row=1, column=3, sticky="w", padx=(16, 0))
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.url_lb = ttk.Label(top, text="", style="Hint.TLabel")
-        self.url_lb.grid(row=1, column=4, sticky="w", padx=(10, 0))
+        self.url_lb.grid(row=2, column=2, columnspan=3, sticky="w", padx=(10, 0), pady=(8, 0))
 
         self.sum_lb = ttk.Label(self, text="[바코드 스캔 불러오기]를 누르세요.", style="PageTitle.TLabel")
         self.sum_lb.grid(row=2, column=0, sticky="w", pady=(12, 2))
@@ -136,6 +139,107 @@ class ShipTab(ttk.Frame):
         self.bundle = []
         self._fill_bundle()
 
+    # ---------------------------------------------------------------- 발송 건수
+    def _count_box(self, parent):
+        import datetime as _dt
+        f = ttk.LabelFrame(parent, text=" 발송 건수 (바코드스캔에 찍힌 상자) ", padding=8)
+        f.grid(row=0, column=1, sticky="nse", padx=(10, 0))
+        today = _dt.date.today()
+        self.c_from = ttk.Entry(f, width=11); self.c_from.grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text="~").grid(row=0, column=1, padx=3)
+        self.c_to = ttk.Entry(f, width=11); self.c_to.grid(row=0, column=2, sticky="w")
+        self.c_from.insert(0, f"{today.replace(day=1):%Y-%m-%d}"); self.c_to.insert(0, f"{today:%Y-%m-%d}")
+        ttk.Button(f, text="조회", command=self.count_query).grid(row=0, column=3, padx=(6, 0))
+        qf = ttk.Frame(f); qf.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        for t, k in (("오늘", "today"), ("이번 달", "month"), ("지난달", "prev")):
+            ttk.Button(qf, text=t, style="Ghost.TButton", command=lambda k=k: self.count_quick(k)).pack(side="left", padx=(0, 4))
+        ttk.Button(qf, text="엑셀로 받기", style="Ghost.TButton", command=self.count_export).pack(side="left", padx=(8, 0))
+        self.c_total = ttk.Label(f, text="[조회]를 누르세요", font=T.f(12, True))
+        self.c_total.grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.c_days = ttk.Label(f, text="", style="Hint.TLabel", wraplength=300, justify="left")
+        self.c_days.grid(row=3, column=0, columnspan=4, sticky="w")
+
+    def _count_range(self):
+        import datetime as _dt
+        try:
+            a = _dt.datetime.strptime(self.c_from.get().strip(), "%Y-%m-%d").date()
+            b = _dt.datetime.strptime(self.c_to.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            messagebox.showwarning("발송 건수", "날짜는 2026-12-01처럼 적어 주세요.")
+            return None
+        if b < a:
+            a, b = b, a
+        return a, b
+
+    def count_quick(self, k):
+        import datetime as _dt
+        t = _dt.date.today()
+        if k == "today":
+            a, b = t, t
+        elif k == "month":
+            a, b = t.replace(day=1), t
+        else:
+            b = t.replace(day=1) - _dt.timedelta(days=1)
+            a = b.replace(day=1)
+        for w, v in ((self.c_from, a), (self.c_to, b)):
+            w.delete(0, "end"); w.insert(0, f"{v:%Y-%m-%d}")
+        self.count_query()
+
+    def count_query(self, quiet=False):
+        rg = self._count_range()
+        if not rg or not S.ship_url(self.app.cfg):
+            return
+        a, b = rg
+        cfg = self.app.cfg
+
+        def done(res):
+            days = res.get("days", {})
+            n_days = (b - a).days + 1
+            total = int(res.get("total", 0))
+            self.c_total.configure(text=f"합계 {total:,}건" + (f"  (하루 평균 {total / n_days:.0f}건)" if n_days > 1 else ""))
+            parts = [f"{d[4:6]}/{d[6:]} {days[d]}" for d in sorted(days, reverse=True)[:14]]
+            more = len(days) - 14
+            self.c_days.configure(text=" · ".join(parts) + (f" … 외 {more}일" if more > 0 else "") if parts else "찍힌 상자 없음")
+
+        def fail(e):
+            if not quiet:
+                messagebox.showwarning("발송 건수", f"건수를 가져오지 못했습니다.\n\n{e}")
+
+        def work():
+            try:
+                return ("ok", S.ship_count(cfg, a, b))
+            except Exception as e:
+                return ("err", e)
+        self.app.bg(work, lambda r: done(r[1]) if r[0] == "ok" else fail(r[1]), "발송 건수 세는 중...", busy=not quiet)
+
+    def count_export(self):
+        from tkinter import filedialog
+        rg = self._count_range()
+        if not rg:
+            return
+        a, b = rg
+        S.OUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = filedialog.asksaveasfilename(title="발송 송장 목록 저장", defaultextension=".xlsx",
+                                            initialdir=str(S.OUT_DIR),
+                                            initialfile=f"발송송장_{a:%Y%m%d}-{b:%Y%m%d}.xlsx",
+                                            filetypes=[("엑셀 파일", "*.xlsx")])
+        if not path:
+            return
+        cfg = self.app.cfg
+
+        def done(res):
+            try:
+                S.write_ship_list_xlsx(path, res, a, b)
+            except Exception as e:
+                messagebox.showerror("엑셀로 받기", f"저장하지 못했습니다 (파일이 열려 있으면 닫아 주세요).\n\n{e}")
+                return
+            msg = f"저장했습니다: {os.path.basename(path)}\n합계 {res.get('total', 0)}건"
+            if res.get("missing"):
+                msg += f"\n\n※ 3개월이 지나 지워진 날 {res['missing']}일은 건수만 있고 목록에는 없습니다."
+            messagebox.showinfo("엑셀로 받기", msg)
+            op.open_file(os.path.dirname(path))
+        self.app.bg(lambda: S.ship_count(cfg, a, b, with_list=True), done, "발송 송장 목록 만드는 중...")
+
     # ---------------------------------------------------------------- 상태
     def refresh(self):
         if S.ship_url(self.app.cfg):
@@ -191,6 +295,7 @@ class ShipTab(ttk.Frame):
         self.sub_lb.configure(text=" · ".join(sub))
         if S.review_lines(self.lines):
             self.after(100, self.open_review)
+        self.after(300, lambda: self.count_query(quiet=True))
         op.log.info(f"[배송] 불러옴: 송장 {len(sc['waybills'])}, 줄 {len(self.lines)}, 잘못 찍힘 {len(sc['bad'])}, "
                     f"롯데에 없음 {len(sc['unknown'])}")
 

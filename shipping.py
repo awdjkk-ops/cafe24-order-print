@@ -656,3 +656,47 @@ def bundle_panel(lines, orders, remaining, printed):
             name = ((base.get("receivers") or [{}])[0] or {}).get("name") or g[0]["name"]
             out.append({"name": name, "entries": entries, "copy": f"{name} / {len(ids)}건 묶음 / " + " / ".join(ids)})
     return out
+
+
+# ---------------------------------------------------------------- 발송 건수 (바코드스캔에 찍힌 12자리 송장, 같은 송장은 1건)
+def ship_count(cfg, d_from, d_to, with_list=False):
+    """돌려줌: {'days': {'yyyyMMdd': 건수}, 'total': n, ('items': [{d,w,o,n}], 'missing': 목록 없는 날 수)}"""
+    url = ship_url(cfg)
+    if not url:
+        raise C.SheetError("배송 시트 주소가 없습니다.")
+    try:
+        return C.sheet_call(url, "shipCount", retries=2, **{"from": f"{d_from:%Y%m%d}", "to": f"{d_to:%Y%m%d}",
+                                                            "list": "1" if with_list else "0"})
+    except C.SheetError as e:
+        if "알 수 없는 요청" in str(e):
+            raise C.SheetError("배송 시트 Apps Script가 예전 버전입니다. 새 코드를 붙여넣고 '새 버전'으로 다시 배포해 주세요.")
+        raise
+
+
+def write_ship_list_xlsx(path, res, d_from, d_to):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "발송 송장"
+    ws.append([f"발송 송장 목록 {d_from:%Y-%m-%d} ~ {d_to:%Y-%m-%d} · 합계 {res.get('total', 0)}건"])
+    ws["A1"].font = Font(bold=True, size=12)
+    ws.append(["찍은 날짜", "송장번호", "주문번호(롯데 상품명 칸)", "받는 분", "카페24 주문"])
+    for c in ws[2]:
+        c.font = Font(bold=True); c.fill = PatternFill("solid", fgColor="E7F5EE")
+    for it in sorted(res.get("items", []), key=lambda x: (x["d"], x["w"])):
+        d = it["d"]
+        ws.append([f"{d[:4]}-{d[4:6]}-{d[6:]}", it["w"], it.get("o", ""), it.get("n", ""),
+                   "O" if ORDER_RE.search(str(it.get("o", ""))) else ""])
+    if res.get("missing"):
+        ws.append([])
+        ws.append([f"※ 3개월이 지나 바코드스캔 줄이 지워진 날 {res['missing']}일은 건수만 남아 있어 목록에 없습니다."])
+    ws.append([])
+    ws.append(["날짜별 건수"])
+    for d in sorted(res.get("days", {})):
+        ws.append([f"{d[:4]}-{d[4:6]}-{d[6:]}", res["days"][d]])
+    for col, w in (("A", 14), ("B", 16), ("C", 34), ("D", 12), ("E", 10)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A3"
+    wb.save(path)
+    return path

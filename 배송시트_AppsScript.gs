@@ -8,18 +8,24 @@
  * 4) 나온 웹 앱 주소(https://script.google.com/macros/s/.../exec)를
  *    프로그램 관리 탭 '배송 시트 주소' 칸에 넣고 저장 (두 PC 모두)
  * - 코드를 고친 뒤에는 배포 관리 > 연필 > 버전 '새 버전' 으로 다시 배포해야 반영됩니다.
+ * 5) (한 번만) 매달 자동 정리 켜기: 위쪽 함수 목록에서 setupAutoCleanup 을 고르고 [실행] → 권한 허용
+ *    → 매달 1일 새벽 3~4시에 3개월 지난 줄을 지웁니다 (지우기 전에 날짜별 발송 건수는 '일별발송' 탭에 남김)
  *
- * 롯데택배 탭: 롯데택배에서 받은 엑셀을 머리줄째 그대로 아래로 계속 붙여넣기
- *   (운송장번호, 상품명(=카페24 주문번호), 수하인명, 집하일자 칸을 머리줄 이름으로 찾음)
+ * 롯데택배 탭: 롯데택배에서 받은 엑셀을 머리줄째 그대로 아래로 계속 붙여넣기 (프로그램에서 끌어다 놓기도 가능)
+ *   (운송장번호, 상품명(=카페24 주문번호), 수하인명, 수하인기본주소, 집하일자 칸만 머리줄 이름으로 찾아 읽음)
  * 바코드스캔 탭: A칸 = 날짜 줄과 스캔한 송장번호, B칸 = 프로그램이 적는 처리 결과
- * 출력기록 탭: 주문서를 출력한 PC가 주문번호·출력 시각·PC를 적음 (자동으로 만들어짐, 손대지 않아도 됨)
  *   (E~H칸 VLOOKUP 등은 자유롭게 써도 됩니다)
+ * 출력기록 탭: 주문서를 출력한 PC가 주문번호·출력 시각·PC를 적음 (자동으로 만들어짐)
+ * 일별발송 탭: 정리로 지운 날짜의 발송 건수 (날짜, 건수) — 지우지 않음 (자동으로 만들어짐)
  */
 
 const LOTTE_SHEET = '롯데택배';
 const SCAN_SHEET = '바코드스캔';
-const PRINT_SHEET = '출력기록';   // 프로그램이 출력한 주문을 적는 탭 (없으면 자동으로 만듦)
-const SCRIPT_VERSION = 3;
+const PRINT_SHEET = '출력기록';
+const DAILY_SHEET = '일별발송';
+const KEEP_MONTHS = 3;
+const SCRIPT_VERSION = 4;
+const NEED = ['운송장번호', '상품명', '수하인명', '수하인기본주소', '집하일자', '자료등록일'];
 
 function sheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -28,58 +34,119 @@ function sheet_(name) {
   return sh;
 }
 
+function tz_() { return Session.getScriptTimeZone(); }
+
 function ymd_(v) {
-  if (v instanceof Date) {
-    return Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyyMMdd');
+  if (v instanceof Date) return Utilities.formatDate(v, tz_(), 'yyyyMMdd');
+  const s = String(v || '');
+  const m = s.match(/(\d{4})\D{0,3}(\d{1,2})\D{0,3}(\d{1,2})/);
+  if (m) return m[1] + ('0' + m[2]).slice(-2) + ('0' + m[3]).slice(-2);
+  return s.replace(/[^0-9]/g, '').slice(0, 8);
+}
+
+function daysAgo_(n) {
+  const d = new Date(); d.setDate(d.getDate() - n);
+  return Utilities.formatDate(d, tz_(), 'yyyyMMdd');
+}
+
+function monthsAgo_(n) {
+  const d = new Date(); d.setMonth(d.getMonth() - n);
+  return Utilities.formatDate(d, tz_(), 'yyyyMMdd');
+}
+
+/** 롯데택배 탭의 머리줄들: [{row, cols:{칸이름: 열번호(1부터)}}] — 붙여넣을 때마다 머리줄이 다시 있어도 됨 */
+function lotteHeaders_(sh) {
+  const found = sh.createTextFinder('운송장번호').matchEntireCell(true).findAll();
+  const lastCol = Math.max(1, sh.getLastColumn());
+  const out = [];
+  const seen = {};
+  found.forEach(function (rg) {
+    const r = rg.getRow();
+    if (seen[r]) return;
+    seen[r] = true;
+    const vals = sh.getRange(r, 1, 1, lastCol).getDisplayValues()[0];
+    const cols = {};
+    NEED.forEach(function (k) { const i = vals.indexOf(k); if (i >= 0) cols[k] = i + 1; });
+    out.push({ row: r, cols: cols });
+  });
+  out.sort(function (a, b) { return a.row - b.row; });
+  return out;
+}
+
+/** 머리줄 구간별로 필요한 칸만, 아래(최근)부터 읽기. fn(row, 값들{칸이름:값}) 가 false 를 돌려주면 멈춤 */
+function scanLotte_(sh, fn, chunk) {
+  const heads = lotteHeaders_(sh);
+  const last = sh.getLastRow();
+  chunk = chunk || 500;
+  for (let h = heads.length - 1; h >= 0; h--) {
+    const top = heads[h].row + 1;
+    const bottom = h + 1 < heads.length ? heads[h + 1].row - 1 : last;
+    if (bottom < top) continue;
+    const cols = heads[h].cols;
+    const keys = Object.keys(cols);
+    if (!cols['운송장번호']) continue;
+    const c0 = Math.min.apply(null, keys.map(function (k) { return cols[k]; }));
+    const c1 = Math.max.apply(null, keys.map(function (k) { return cols[k]; }));
+    for (let end = bottom; end >= top; end -= chunk) {
+      const start = Math.max(top, end - chunk + 1);
+      const vals = sh.getRange(start, c0, end - start + 1, c1 - c0 + 1).getDisplayValues();
+      for (let i = vals.length - 1; i >= 0; i--) {
+        const rec = {};
+        keys.forEach(function (k) { rec[k] = vals[i][cols[k] - c0]; });
+        if (fn(start + i, rec) === false) return;
+      }
+    }
   }
-  return String(v || '').replace(/[^0-9]/g, '').slice(0, 8);
 }
 
 /** 최근 days일 집하분: [{w: 운송장, o: 상품명칸(주문번호), n: 수하인명, a: 수하인기본주소, d: 집하일자}] */
 function listLotte_(days) {
   const sh = sheet_(LOTTE_SHEET);
-  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
-  if (last < 1) return { items: [], header: false };
-  const vals = sh.getRange(1, 1, last, lastCol).getDisplayValues();
-  let iw = -1, io = -1, in_ = -1, id = -1, ir = -1, ia = -1;
-  const out = [];
   const limit = Number(days) > 0 ? Number(days) : 5;
-  const since = new Date(); since.setDate(since.getDate() - limit);
-  const sinceYmd = Utilities.formatDate(since, Session.getScriptTimeZone(), 'yyyyMMdd');
-  for (let r = 0; r < vals.length; r++) {
-    const row = vals[r];
-    const wIdx = row.indexOf('운송장번호');
-    if (wIdx >= 0) {                       // 머리줄 (붙여넣을 때마다 다시 나와도 됨)
-      iw = wIdx; io = row.indexOf('상품명'); in_ = row.indexOf('수하인명');
-      id = row.indexOf('집하일자'); ir = row.indexOf('자료등록일'); ia = row.indexOf('수하인기본주소');
-      continue;
+  const since = daysAgo_(limit);
+  const out = [];
+  let old = 0, header = false;
+  scanLotte_(sh, function (row, r) {
+    header = true;
+    const w = String(r['운송장번호'] || '').replace(/[^0-9]/g, '');
+    if (!w) return true;
+    const d = ymd_(r['집하일자']) || ymd_(r['자료등록일']);
+    if (d && d < since) {
+      old++;
+      return old < 300;                 // 오래된 줄이 300개 이어지면 그 위는 더 오래된 것 → 멈춤
     }
-    if (iw < 0) continue;
-    const w = String(row[iw] || '').replace(/[^0-9]/g, '');
-    if (!w) continue;
-    let d = id >= 0 ? ymd_(row[id]) : '';
-    if (!d && ir >= 0) d = ymd_(row[ir]);
-    if (d && d < sinceYmd) continue;
-    out.push({ w: w, o: io >= 0 ? String(row[io] || '') : '', n: in_ >= 0 ? String(row[in_] || '') : '',
-               a: ia >= 0 ? String(row[ia] || '') : '', d: d });
-  }
-  return { items: out, header: iw >= 0 };
+    old = 0;
+    out.push({ w: w, o: String(r['상품명'] || ''), n: String(r['수하인명'] || ''), a: String(r['수하인기본주소'] || ''), d: d });
+    return true;
+  });
+  out.reverse();
+  return { items: out, header: header || lotteHeaders_(sh).length > 0 };
 }
 
-/** B칸이 비었거나 '엑셀 만듦'인 스캔 줄: [{r: 줄번호, v: A칸 값, b: B칸}] (날짜 줄도 함께 — 프로그램이 거름) */
+/** B칸이 비었거나 '엑셀 만듦'인 스캔 줄 (아래부터 읽고, 처리 끝난 줄이 3000개 이어지면 멈춤) */
 function listScans_() {
   const sh = sheet_(SCAN_SHEET);
   const last = sh.getLastRow();
   if (last < 1) return { items: [] };
-  const vals = sh.getRange(1, 1, last, 2).getDisplayValues();
   const out = [];
-  for (let r = 0; r < vals.length; r++) {
-    const a = String(vals[r][0] || '').trim();
-    const b = String(vals[r][1] || '').trim();
-    if (!a) continue;
-    if (b && b.indexOf('엑셀 만듦') !== 0) continue;   // 처리 끝난 줄은 건너뜀 (엑셀만 만든 줄은 다시 확인)
-    out.push({ r: r + 1, v: a, b: b });
+  let done = 0;
+  for (let end = last; end >= 1; end -= 1000) {
+    const start = Math.max(1, end - 999);
+    const vals = sh.getRange(start, 1, end - start + 1, 2).getDisplayValues();
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const a = String(vals[i][0] || '').trim();
+      const b = String(vals[i][1] || '').trim();
+      if (!a) continue;
+      if (b && b.indexOf('엑셀 만듦') !== 0) {
+        if (/^\d{12}$/.test(a.replace(/\s/g, ''))) done++;
+        if (done >= 3000) { out.reverse(); return { items: out }; }
+        continue;
+      }
+      if (/^\d{12}$/.test(a.replace(/\s/g, ''))) done = 0;
+      out.push({ r: start + i, v: a, b: b });
+    }
   }
+  out.reverse();
   return { items: out };
 }
 
@@ -120,27 +187,19 @@ function listPrinted_(days) {
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(PRINT_SHEET);
   if (!sh || sh.getLastRow() < 2) return { items: {} };
   const limit = Number(days) > 0 ? Number(days) : 30;
-  const since = new Date(); since.setDate(since.getDate() - limit);
-  const sinceTxt = Utilities.formatDate(since, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const since = daysAgo_(limit);
   const vals = sh.getRange(2, 1, sh.getLastRow() - 1, 3).getDisplayValues();
   const out = {};
-  for (let i = 0; i < vals.length; i++) {
+  for (let i = vals.length - 1; i >= 0; i--) {
     const id = vals[i][0], t = vals[i][1];
-    if (!id || t.slice(0, 10) < sinceTxt) continue;
+    if (!id) continue;
+    if (ymd_(t) < since) break;
     if (!out[id] || t < out[id][0]) out[id] = [t, vals[i][2]];
   }
   return { items: out };
 }
 
-function out_(e, obj) {
-  const cb = e && e.parameter && e.parameter.callback;
-  const json = JSON.stringify(obj);
-  if (cb) return ContentService.createTextOutput(cb + '(' + json + ');').setMimeType(ContentService.MimeType.JAVASCRIPT);
-  return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
-}
-
-/** 롯데 엑셀 올리기 (프로그램에서 끌어다 놓기): payload {header:[...], rows:[[...]...]}
- *  이미 탭에 있는 운송장번호는 건너뜀. dry=1이면 세기만 함. 값 형식(숫자/글자)은 엑셀 그대로 */
+/** 롯데 엑셀 올리기: payload {header:[...], rows:[[...]...]} — 이미 있는 운송장번호는 건너뜀 (운송장번호 칸만 읽음) */
 function appendLotte_(payload, dry) {
   const sh = sheet_(LOTTE_SHEET);
   const header = payload.header || [];
@@ -148,18 +207,17 @@ function appendLotte_(payload, dry) {
   const wi = header.indexOf('운송장번호');
   if (wi < 0) throw new Error("롯데택배 엑셀이 아닙니다 ('운송장번호' 칸이 없음)");
   const have = {};
-  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
-  if (last > 0 && lastCol > 0) {
-    const vals = sh.getRange(1, 1, last, lastCol).getDisplayValues();
-    let iw = -1;
-    for (let r = 0; r < vals.length; r++) {
-      const k = vals[r].indexOf('운송장번호');
-      if (k >= 0) { iw = k; continue; }
-      if (iw < 0) continue;
-      const w = String(vals[r][iw] || '').replace(/[^0-9]/g, '');
+  const heads = lotteHeaders_(sh);
+  const last = sh.getLastRow();
+  heads.forEach(function (h, k) {
+    const top = h.row + 1, bottom = k + 1 < heads.length ? heads[k + 1].row - 1 : last;
+    const c = h.cols['운송장번호'];
+    if (!c || bottom < top) return;
+    sh.getRange(top, c, bottom - top + 1, 1).getDisplayValues().forEach(function (v) {
+      const w = String(v[0] || '').replace(/[^0-9]/g, '');
       if (w) have[w] = true;
-    }
-  }
+    });
+  });
   const add = [];
   let skipped = 0;
   rows.forEach(function (row) {
@@ -179,6 +237,185 @@ function appendLotte_(payload, dry) {
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
   sh.getRange(sh.getLastRow() + 1, 1, data.length, width).setValues(data);
   return { added: add.length, skipped: skipped };
+}
+
+// ---------------------------------------------------------------- 발송 건수
+/** 바코드스캔 탭: 날짜 줄 기준으로 [{d:'yyyyMMdd', w:'12자리', row}] — 같은 송장은 처음 찍힌 날 하나만 */
+function scanDays_(sh) {
+  const last = sh.getLastRow();
+  if (last < 1) return [];
+  const vals = sh.getRange(1, 1, last, 2).getDisplayValues();
+  const out = [], seen = {};
+  let cur = '';
+  for (let i = 0; i < vals.length; i++) {
+    const a = String(vals[i][0] || '').trim();
+    if (!a) continue;
+    const digits = a.replace(/\s/g, '');
+    if (/^\d{12}$/.test(digits)) {
+      if (!cur || seen[digits]) continue;
+      seen[digits] = true;
+      out.push({ d: cur, w: digits, row: i + 1, b: vals[i][1] });
+    } else if (/\d{4}\D{1,3}\d{1,2}\D{1,3}\d{1,2}/.test(a)) {
+      cur = ymd_(a);
+    }
+  }
+  return out;
+}
+
+function dailySheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(DAILY_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(DAILY_SHEET);
+    sh.appendRow(['날짜', '발송 건수']);
+  }
+  return sh;
+}
+
+function dailyMap_() {
+  const sh = dailySheet_();
+  const out = {};
+  if (sh.getLastRow() >= 2) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 2).getDisplayValues().forEach(function (v) {
+      const d = ymd_(v[0]);
+      if (d) out[d] = Number(String(v[1]).replace(/[^0-9]/g, '')) || 0;
+    });
+  }
+  return out;
+}
+
+/** 기간 발송 건수: from/to 'yyyyMMdd'. list=1 이면 송장 목록(날짜·송장·상품명칸·수하인명)도 */
+function shipCount_(from, to, list) {
+  from = ymd_(from); to = ymd_(to);
+  const days = {};
+  const old = dailyMap_();
+  Object.keys(old).forEach(function (d) { if (d >= from && d <= to) days[d] = old[d]; });
+  const scans = scanDays_(sheet_(SCAN_SHEET));
+  const items = [];
+  scans.forEach(function (s) {
+    if (s.d < from || s.d > to || old[s.d] != null) return;
+    days[s.d] = (days[s.d] || 0) + 1;
+    if (list) items.push({ d: s.d, w: s.w });
+  });
+  let total = 0;
+  Object.keys(days).forEach(function (d) { total += days[d]; });
+  const res = { days: days, total: total };
+  if (list) {
+    const info = {};
+    const need = {};
+    items.forEach(function (x) { need[x.w] = true; });
+    scanLotte_(sheet_(LOTTE_SHEET), function (row, r) {
+      const w = String(r['운송장번호'] || '').replace(/[^0-9]/g, '');
+      if (need[w]) {
+        const e = info[w] || { o: [], n: String(r['수하인명'] || '') };
+        if (r['상품명'] && e.o.indexOf(String(r['상품명'])) < 0) e.o.push(String(r['상품명']));
+        info[w] = e;
+      }
+      return true;
+    });
+    res.items = items.map(function (x) {
+      const e = info[x.w] || { o: [], n: '' };
+      return { d: x.d, w: x.w, o: e.o.join(', '), n: e.n };
+    });
+    res.missing = Object.keys(old).filter(function (d) { return d >= from && d <= to; }).length;   // 목록 없이 건수만 남은 날
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 매달 자동 정리
+/** (한 번만 실행) 매달 1일 새벽 자동 정리 켜기 */
+function setupAutoCleanup() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'monthlyCleanup') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('monthlyCleanup').timeBased().onMonthDay(1).atHour(3).create();
+  dailySheet_();
+  Logger.log('매달 1일 새벽 자동 정리를 켰습니다.');
+}
+
+function deleteRowSet_(sh, rows) {
+  rows.sort(function (a, b) { return b - a; });
+  let i = 0;
+  while (i < rows.length) {
+    let j = i;
+    while (j + 1 < rows.length && rows[j + 1] === rows[j] - 1) j++;
+    sh.deleteRows(rows[j], i === j ? 1 : (rows[i] - rows[j] + 1));
+    i = j + 1;
+  }
+}
+
+/** 3개월 지난 줄 지우기 (지우기 전에 날짜별 발송 건수는 '일별발송' 탭에) */
+function monthlyCleanup() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60000);
+  try {
+    const cut = monthsAgo_(KEEP_MONTHS);
+    // 1) 바코드스캔: 날짜별 건수를 일별발송 탭에 남기고, 3개월 지난 줄(날짜 줄 포함) 지우기
+    const sh = sheet_(SCAN_SHEET);
+    const last = sh.getLastRow();
+    if (last >= 1) {
+      const vals = sh.getRange(1, 1, last, 2).getDisplayValues();
+      const counts = {}, seen = {};
+      const del = [];
+      let cur = '', curRow = 0, keepDay = false;
+      const dayRows = {};
+      for (let i = 0; i < vals.length; i++) {
+        const a = String(vals[i][0] || '').trim(), b = String(vals[i][1] || '').trim();
+        const digits = a.replace(/\s/g, '');
+        if (/\d{4}\D{1,3}\d{1,2}\D{1,3}\d{1,2}/.test(a) && !/^\d{12}$/.test(digits)) {
+          cur = ymd_(a); curRow = i + 1;
+          dayRows[curRow] = cur;
+          continue;
+        }
+        if (!cur || cur >= cut) continue;
+        if (/^\d{12}$/.test(digits)) {
+          if (!seen[digits]) { seen[digits] = true; counts[cur] = (counts[cur] || 0) + 1; }
+          del.push(i + 1);                              // 3개월 지난 줄은 처리 여부와 상관없이 지움 (건수는 위에서 남김)
+        } else if (a) {
+          del.push(i + 1);                              // 잘못 찍힌 번호 등
+        }
+      }
+      Object.keys(dayRows).forEach(function (r) {
+        const d = dayRows[r];
+        if (d !== 'KEEP' && d < cut) del.push(Number(r));
+      });
+      const daily = dailySheet_();
+      const have = dailyMap_();
+      const add = Object.keys(counts).filter(function (d) { return have[d] == null; }).sort()
+        .map(function (d) { return [d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8), counts[d]]; });
+      if (add.length) daily.getRange(daily.getLastRow() + 1, 1, add.length, 2).setValues(add);
+      deleteRowSet_(sh, del);
+    }
+    // 2) 롯데택배: 집하일 3개월 지난 줄 지우기
+    const lt = sheet_(LOTTE_SHEET);
+    const ldel = [];
+    scanLotte_(lt, function (row, r) {
+      const d = ymd_(r['집하일자']) || ymd_(r['자료등록일']);
+      if (d && d < cut) ldel.push(row);
+      return true;
+    });
+    deleteRowSet_(lt, ldel);
+    // 3) 출력기록: 3개월 지난 줄 지우기
+    const pr = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(PRINT_SHEET);
+    if (pr && pr.getLastRow() >= 2) {
+      const pdel = [];
+      pr.getRange(2, 2, pr.getLastRow() - 1, 1).getDisplayValues().forEach(function (v, i) {
+        if (ymd_(v[0]) && ymd_(v[0]) < cut) pdel.push(i + 2);
+      });
+      deleteRowSet_(pr, pdel);
+    }
+    return { cut: cut };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------- 웹 앱
+function out_(e, obj) {
+  const cb = e && e.parameter && e.parameter.callback;
+  const json = JSON.stringify(obj);
+  if (cb) return ContentService.createTextOutput(cb + '(' + json + ');').setMimeType(ContentService.MimeType.JAVASCRIPT);
+  return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
 }
 
 function doPost(e) {
@@ -202,11 +439,16 @@ function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
     let res;
-    if (p.action === 'ping') res = { version: SCRIPT_VERSION, lotte: !!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOTTE_SHEET),
-                                     scan: !!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SCAN_SHEET) };
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (p.action === 'ping') {
+      const trig = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'monthlyCleanup'; });
+      res = { version: SCRIPT_VERSION, lotte: !!ss.getSheetByName(LOTTE_SHEET), scan: !!ss.getSheetByName(SCAN_SHEET),
+              cleanup: trig };
+    }
     else if (p.action === 'listLotte') res = listLotte_(p.days);
     else if (p.action === 'listScans') res = listScans_();
     else if (p.action === 'listPrinted') res = listPrinted_(p.days);
+    else if (p.action === 'shipCount') res = shipCount_(p.from, p.to, p.list === '1');
     else if (p.action === 'addPrinted') {
       const lock = LockService.getScriptLock();
       lock.waitLock(20000);
