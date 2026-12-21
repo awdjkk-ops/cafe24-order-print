@@ -10,8 +10,8 @@ import shipping as S
 import theme as T
 from gui_schedule import hint
 
-COLS = [("chk", "", 34), ("wb", "송장번호", 120), ("order", "주문번호", 150), ("name", "받는 분", 80),
-        ("status", "카페24 상태", 150), ("items", "품목", 50), ("note", "비고", 420)]
+COLS = [("wb", "송장번호", 115), ("order", "주문번호", 150), ("name", "받는 분", 80),
+        ("status", "카페24 상태", 130), ("items", "품목", 44), ("note", "비고", 420)]
 KIND_TAG = {"claim": "red", "err": "red", "shipped": "gray", "extra": "gray", "wait": "gray", "bundle": "yellow",
             "nowb": "orange", "conflict": "purple", "done": "done"}
 YELLOW, ORANGE, PURPLE = "#FFF6CC", "#FAEEDA", "#EEEDFE"
@@ -26,11 +26,25 @@ class ShipTab(ttk.Frame):
         self.lines = []
         self.columnconfigure(0, weight=1)
 
+        # ── 롯데 엑셀 올리기 (끌어다 놓기 / 파일 고르기)
+        drop = tk.Frame(self, bg=T.CARD, highlightthickness=2, highlightbackground="#B9C3BE", cursor="hand2")
+        drop.grid(row=0, column=0, sticky="we", pady=(0, 8))
+        self.drop_lb = tk.Label(drop, text="롯데택배 엑셀을 여기로 끌어다 놓으세요  (또는 이곳을 눌러 파일 고르기)",
+                                bg=T.CARD, fg=T.INK, font=T.f(11, True), pady=8, cursor="hand2")
+        self.drop_lb.pack(fill="x")
+        self.drop_sub = tk.Label(drop, text="", bg=T.CARD, fg="#666666", font=T.f(9), pady=0)
+        self.drop_sub.pack(fill="x", pady=(0, 6))
+        for w in (drop, self.drop_lb, self.drop_sub):
+            w.bind("<Button-1>", lambda e: self.pick_lotte())
+        self.drop = drop
+        self._enable_dnd([drop, self.drop_lb, self.drop_sub])
+        self._show_last_upload()
+
         top = ttk.LabelFrame(self, text=" 배송 처리 (바코드로 찍은 송장 → 카페24) ", padding=10)
-        top.grid(row=0, column=0, sticky="we")
-        hint(top, "배송 시트의 '롯데택배' 탭(롯데 엑셀 붙여넣기)과 '바코드스캔' 탭(A칸에 찍은 송장)을 읽어, 찍힌 상자의 "
-                  "카페24 주문 중 '배송준비중' 품목만 배송 처리합니다. 처리가 끝난 스캔 줄은 B칸에 결과가 적혀 다음부터 "
-                  "나오지 않습니다. 두 PC에서 함께 써도 이미 배송된 주문은 건너뜁니다.",
+        top.grid(row=1, column=0, sticky="we")
+        hint(top, "배송 시트의 '롯데택배' 탭(위 칸에 끌어다 놓거나 직접 붙여넣기)과 '바코드스캔' 탭(A칸에 찍은 송장)을 읽어, "
+                  "찍힌 상자의 카페24 주문 중 '배송준비중' 품목만 배송 처리합니다. 처리가 끝난 스캔 줄은 B칸에 결과가 적혀 "
+                  "다음부터 나오지 않습니다. 두 PC에서 함께 써도 이미 배송된 주문은 건너뜁니다.",
              row=0, column=0, columnspan=6, sticky="w", pady=(0, 8), wrap=900)
         ttk.Label(top, text="롯데 자료 읽을 기간: 최근").grid(row=1, column=0, sticky="w")
         self.days = tk.StringVar(value=str((app.cfg or {}).get("ship_days", 5)))
@@ -44,26 +58,42 @@ class ShipTab(ttk.Frame):
         self.url_lb.grid(row=1, column=4, sticky="w", padx=(10, 0))
 
         self.sum_lb = ttk.Label(self, text="[바코드 스캔 불러오기]를 누르세요.", style="PageTitle.TLabel")
-        self.sum_lb.grid(row=1, column=0, sticky="w", pady=(12, 2))
+        self.sum_lb.grid(row=2, column=0, sticky="w", pady=(12, 2))
         self.sub_lb = ttk.Label(self, text="", style="PageHint.TLabel", wraplength=1000, justify="left")
-        self.sub_lb.grid(row=2, column=0, sticky="w")
+        self.sub_lb.grid(row=3, column=0, sticky="w")
 
         self.banner = tk.Label(self, text="", bg=YELLOW, fg=BROWN, anchor="w", padx=10, pady=6, cursor="hand2",
                                font=T.f(10, True))
         self.banner.bind("<Button-1>", lambda e: self.open_review())
-        lf = ttk.Frame(self, width=1000, height=430); lf.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+
+        # ── 체크 버튼 줄 (표 바로 위)
+        cf = ttk.Frame(self, style="Page.TFrame"); cf.grid(row=5, column=0, sticky="we", pady=(8, 0))
+        ttk.Button(cf, text="모두 체크", command=lambda: self._set_all(True), style="Page.TButton").pack(side="left")
+        ttk.Button(cf, text="모두 해제", command=lambda: self._set_all(False), style="Page.TButton").pack(side="left", padx=6)
+        self.sel_lb = ttk.Label(cf, text="", style="PageHint.TLabel"); self.sel_lb.pack(side="left", padx=(8, 0))
+        ttk.Label(cf, text="표 맨 위 체크 상자를 눌러도 모두 체크/해제 · 이미 엑셀로 내보낸 주문(✔)·자체배송(⊘)은 제외",
+                  style="PageHint.TLabel").pack(side="right")
+
+        # ── 표 + 묶음배송 확인 칸
+        body = ttk.Frame(self, style="Page.TFrame"); body.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
+        lf = ttk.Frame(body, width=700, height=430); lf.grid(row=0, column=0, sticky="nsew")
         lf.grid_propagate(False)
         lf.columnconfigure(0, weight=1); lf.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(lf, columns=[c[0] for c in COLS], show="headings", selectmode="extended")
+        self._make_check_images()
+        st = ttk.Style(self)
+        st.configure("Ship.Treeview", rowheight=28)
+        self.tree = ttk.Treeview(lf, columns=[c[0] for c in COLS], show="tree headings", selectmode="extended",
+                                 style="Ship.Treeview")
+        self.tree.column("#0", width=44, minwidth=44, stretch=False, anchor="center")
+        self.tree.heading("#0", image=self.img["off"], command=self._toggle_all_head)
         for k, t, w in COLS:
             self.tree.heading(k, text=t)
-            self.tree.column(k, width=w, minwidth=30, stretch=False, anchor="center" if k in ("chk", "items") else "w")
+            self.tree.column(k, width=w, minwidth=30, stretch=False, anchor="center" if k == "items" else "w")
         self.tree.tag_configure("red", foreground=T.RED)
         self.tree.tag_configure("gray", foreground="#9A9A9A")
         self.tree.tag_configure("yellow", background=YELLOW, foreground=BROWN)
         self.tree.tag_configure("orange", background=ORANGE, foreground=BROWN)
         self.tree.tag_configure("purple", background=PURPLE, foreground=PURPLE_INK)
-        self.tree.tag_configure("sep", foreground=T.INK)
         self.tree.tag_configure("done", foreground="#1B7F3B", background=T.HILITE)
         self.tree.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview); sb.grid(row=0, column=1, sticky="ns")
@@ -74,21 +104,37 @@ class ShipTab(ttk.Frame):
         self.tree.bind("<Button-3>", self._menu)
         self.tree.bind("<Shift-MouseWheel>", lambda e: self.tree.xview_scroll(-1 if e.delta > 0 else 1, "units"))
 
-        bf = ttk.Frame(self, style="Page.TFrame"); bf.grid(row=5, column=0, sticky="we", pady=(8, 0))
-        ttk.Button(bf, text="모두 체크", command=lambda: self._set_all(True), style="Page.TButton").pack(side="left")
-        ttk.Button(bf, text="모두 해제", command=lambda: self._set_all(False), style="Page.TButton").pack(side="left", padx=6)
+        bp = ttk.LabelFrame(body, text=" 묶음배송 확인 ", padding=8, width=330, height=430)
+        bp.grid(row=0, column=1, sticky="nsew", padx=(10, 0)); bp.grid_propagate(False)
+        bp.columnconfigure(0, weight=1); bp.rowconfigure(1, weight=1)
+        ttk.Label(bp, text="찍힌 상자 고객 중 배송준비중·보류 주문이 2건 이상인 고객", style="Hint.TLabel",
+                  wraplength=300).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.bt = T.text_box(tk.Text(bp, width=20, height=10, wrap="word", font=T.f(10)))
+        self.bt.grid(row=1, column=0, sticky="nsew", pady=(4, 4))
+        bsb = ttk.Scrollbar(bp, orient="vertical", command=self.bt.yview); bsb.grid(row=1, column=1, sticky="ns", pady=(4, 4))
+        self.bt.configure(yscrollcommand=bsb.set, state="disabled")
+        self.bt.tag_configure("name", font=T.f(10, True), spacing1=6)
+        self.bt.tag_configure("ok", foreground="#1B7F3B")
+        self.bt.tag_configure("warn", foreground="#993C1D")
+        self.bt.tag_configure("hold", foreground=PURPLE_INK)
+        self.bt.tag_configure("dim", foreground="#777777")
+        ttk.Button(bp, text="복사", command=self._copy_bundle).grid(row=2, column=0, sticky="w")
+        self.bundle_copy = ""
+
+        bf = ttk.Frame(self, style="Page.TFrame"); bf.grid(row=7, column=0, sticky="we", pady=(8, 0))
         ttk.Button(bf, text="찍힌 번호 문제 보기", command=self.show_problems, style="Page.TButton").pack(side="left")
         ttk.Button(bf, text="카페24에 바로 배송 처리", command=self.ship_direct, style="Page.TButton").pack(side="right")
         ttk.Button(bf, text="카페24 일괄배송 엑셀 만들기", style="Page.Accent.TButton", command=self.make_csv).pack(
             side="right", padx=6)
-        self.sel_lb = ttk.Label(bf, text="", style="PageHint.TLabel"); self.sel_lb.pack(side="left", padx=(12, 0))
-        hint(self, "체크(☑) 칸을 누르면 이번에 보낼지 정합니다. 노란 줄 = 묶음 후보(같은 받는 분, 송장이 안 찍힌 주문 · 기본 체크), "
+        hint(self, "체크 상자를 누르면 이번에 보낼지 정합니다. 노란 줄 = 묶음 후보(같은 받는 분, 송장이 안 찍힌 주문 · 기본 체크), "
                    "주황 줄 = 송장 없는 같은 받는 분 주문(늦게 들어와 같이 넣었을 수 있음 · 기본 해제), 보라 줄 = 네이버페이↔스마트스토어라 "
                    "같은 송장 불가(엑셀에서 빠짐 → 카페24에서 자체배송), 빨간 줄 = 취소·반품 신청, 회색 = 이미 배송됨·추가 상자 등 건너뜀. "
                    "한 주문이 상자 여러 개면 처음 찍힌 송장 하나로 주문 전체를 처리합니다. 엑셀 파일은 '택배발송 파일' 폴더에 "
                    "'일괄배송_날짜_시간.csv'로 저장되며, 카페24 배송준비중 관리 → [송장번호 일괄받기]에서 올리면 됩니다.",
-             row=6, column=0, sticky="w", pady=(8, 0), wrap=1000, page=True)
+             row=8, column=0, sticky="w", pady=(8, 0), wrap=1000, page=True)
         self.refresh()
+        self.bundle = []
+        self._fill_bundle()
 
     # ---------------------------------------------------------------- 상태
     def refresh(self):
@@ -122,12 +168,13 @@ class ShipTab(ttk.Frame):
             if scan["waybills"]:
                 remaining = S.fetch_remaining(cfg, token, days)
                 printed, old = S.load_printed(cfg)
-            return {"scan": scan, "lines": S.plan(scan, orders, remaining, printed), "n_lotte": len(lotte),
+            lines = S.plan(scan, orders, remaining, printed)
+            return {"scan": scan, "lines": lines, "n_lotte": len(lotte), "bundle": S.bundle_panel(lines, orders, remaining, printed),
                     "n_scan": len(scans), "header": header, "old_script": old}
         self.app.bg(work, self._loaded, "배송 시트·카페24 주문 확인 중...", progress=True)
 
     def _loaded(self, r):
-        self.scan, self.lines = r["scan"], r["lines"]
+        self.scan, self.lines, self.bundle = r["scan"], r["lines"], r.get("bundle", [])
         sc = self.scan
         if not r["header"] and r["n_lotte"] == 0:
             messagebox.showwarning("배송", "'롯데택배' 탭에서 '운송장번호' 머리줄을 찾지 못했습니다.\n롯데 엑셀을 머리줄째 붙여넣어 주세요.")
@@ -147,22 +194,64 @@ class ShipTab(ttk.Frame):
         op.log.info(f"[배송] 불러옴: 송장 {len(sc['waybills'])}, 줄 {len(self.lines)}, 잘못 찍힘 {len(sc['bad'])}, "
                     f"롯데에 없음 {len(sc['unknown'])}")
 
+    def _img_of(self, ln):
+        if ln["kind"] == "conflict":
+            return self.img["no"]
+        if ln["kind"] == "done":
+            return self.img["done"]
+        if not ln["items"]:
+            return self.img["none"]
+        return self.img["on"] if ln["check"] else self.img["off"]
+
     def _draw(self):
         self.tree.delete(*self.tree.get_children())
         prev = None
         for i, ln in enumerate(self.lines):
-            if ln["kind"] == "conflict":
-                chk = "⊘"
-            else:
-                chk = ("☑" if ln["check"] else "☐") if ln["items"] and ln["kind"] != "done" else ("✔" if ln["kind"] == "done" else "–")
             wb = ln["waybill"] if ln["waybill"] != prev else "〃"
             prev = ln["waybill"]
             order = ln["order"] + (f"  ({ln['bundle'][0]}/{ln['bundle'][1]})" if ln.get("bundle") else "")
-            self.tree.insert("", "end", iid=str(i), values=(chk, wb, order, ln["name"], ln["status"],
-                                                           len(ln["items"]) or "", ln["note"]),
+            self.tree.insert("", "end", iid=str(i), image=self._img_of(ln),
+                             values=(wb, order, ln["name"], ln["status"], len(ln["items"]) or "", ln["note"]),
                              tags=(KIND_TAG.get(ln["kind"], ""),))
         self._count()
         self._banner()
+        self._head_state()
+        self._fill_bundle()
+
+    def _checkable(self):
+        return [ln for ln in self.lines if ln["items"] and ln["kind"] not in ("done", "conflict")]
+
+    def _head_state(self):
+        c = self._checkable()
+        self.tree.heading("#0", image=self.img["on"] if c and all(ln["check"] for ln in c) else self.img["off"])
+
+    def _toggle_all_head(self):
+        c = self._checkable()
+        self._set_all(not (c and all(ln["check"] for ln in c)))
+
+    def _make_check_images(self):
+        """큰 체크 상자 그림 (20px): 켜짐 / 꺼짐 / 내보냄 ✔ / 자체배송 ⊘ / 없음"""
+        from PIL import Image, ImageDraw, ImageTk
+        S_, R = 22, 4
+
+        def box(fill, border, mark=None, color="white"):
+            im = Image.new("RGBA", (S_, S_), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            if border:
+                d.rounded_rectangle([1, 1, S_ - 2, S_ - 2], radius=R, fill=fill, outline=border, width=2)
+            if mark == "v":
+                d.line([(5, 11), (9, 15), (16, 6)], fill=color, width=3)
+            elif mark == "no":
+                d.ellipse([4, 4, S_ - 5, S_ - 5], outline=color, width=2)
+                d.line([(7, S_ - 7), (S_ - 7, 7)], fill=color, width=2)
+            elif mark == "dash":
+                d.line([(7, 11), (14, 11)], fill=color, width=2)
+            return ImageTk.PhotoImage(im)
+        self.img = {"on": box("#1B7F3B", "#1B7F3B", "v"),
+                    "off": box("#FFFFFF", "#555555"),
+                    "done": box(None, None, "v", "#1B7F3B"),
+                    "no": box(None, None, "no", PURPLE_INK),
+                    "none": box(None, None, "dash", "#AAAAAA")}
 
     def _banner(self):
         b = [ln for ln in self.lines if ln["kind"] == "bundle"]
@@ -181,7 +270,7 @@ class ShipTab(ttk.Frame):
         people = len({ln["group"] for ln in b + n + c})
         self.banner.configure(text=f"⚠ {' · '.join(parts)} ({people}명) — 누르면 확인 창을 다시 엽니다",
                               wraplength=1000, justify="left")
-        self.banner.grid(row=3, column=0, sticky="we", pady=(6, 0))
+        self.banner.grid(row=4, column=0, sticky="we", pady=(6, 0))
 
     def _count(self):
         sel = S.selected(self.lines)
@@ -202,7 +291,7 @@ class ShipTab(ttk.Frame):
         self.sel_lb.configure(text=f"체크한 주문 {len(sel)}건 · 품목 {sum(len(ln['items']) for ln in sel)}줄")
 
     def _click(self, e):
-        if self.tree.identify_region(e.x, e.y) != "cell" or self.tree.identify_column(e.x) != "#1":
+        if self.tree.identify_region(e.x, e.y) not in ("tree", "cell") or self.tree.identify_column(e.x) != "#0":
             return
         iid = self.tree.identify_row(e.y)
         if iid:
@@ -217,16 +306,135 @@ class ShipTab(ttk.Frame):
                 continue
             if ln["items"] and ln["kind"] != "done":
                 ln["check"] = not ln["check"]
-                v = list(self.tree.item(iid, "values")); v[0] = "☑" if ln["check"] else "☐"
-                self.tree.item(iid, values=v)
+                self.tree.item(iid, image=self._img_of(ln))
         self._count()
         self._banner()
+        self._head_state()
 
     def _set_all(self, on):
-        for ln in self.lines:
-            if ln["items"] and ln["kind"] not in ("done", "conflict"):
-                ln["check"] = on
+        for ln in self._checkable():
+            ln["check"] = on
         self._draw()
+
+    # ---------------------------------------------------------------- 묶음배송 확인 칸
+    def _fill_bundle(self):
+        groups = getattr(self, "bundle", []) or []
+        t = self.bt
+        t.configure(state="normal"); t.delete("1.0", "end")
+        if not self.lines:
+            t.insert("end", "[바코드 스캔 불러오기]를 누르면 여기에 보입니다.", "dim")
+        elif not groups:
+            t.insert("end", "찍힌 상자 고객 중 묶음으로 보낼 주문이 있는 고객이 없습니다.", "dim")
+        copies = []
+        for g in groups:
+            t.insert("end", f"{g['name']} · {len(g['entries'])}건\n", "name")
+            for e in g["entries"]:
+                t.insert("end", f"  {e['order']} · ")
+                t.insert("end", e["text"] + "\n", e["tag"])
+            copies.append(g["copy"])
+        t.configure(state="disabled")
+        self.bundle_copy = "\n".join(copies)
+
+    def _copy_bundle(self):
+        if not self.bundle_copy:
+            self.app.flash("복사할 묶음배송이 없습니다.")
+            return
+        self._copy(self.bundle_copy, "묶음배송 확인")
+
+    # ---------------------------------------------------------------- 롯데 엑셀 올리기
+    def _enable_dnd(self, widgets):
+        """끌어다 놓기 (tkinterdnd2 부품이 있을 때만 — 없으면 눌러서 파일 고르기만)"""
+        self.dnd_ok = False
+        try:
+            from tkinterdnd2 import TkinterDnD, DND_FILES
+            from tkinterdnd2.TkinterDnD import DnDWrapper
+            TkinterDnD._require(self.winfo_toplevel())
+            for w in widgets:
+                DnDWrapper.drop_target_register(w, DND_FILES)
+                DnDWrapper.dnd_bind(w, "<<Drop>>", self._on_drop)
+                DnDWrapper.dnd_bind(w, "<<DropEnter>>", lambda e: (self.drop.configure(highlightbackground="#1B7F3B"), e.action)[1])
+                DnDWrapper.dnd_bind(w, "<<DropLeave>>", lambda e: (self.drop.configure(highlightbackground="#B9C3BE"), e.action)[1])
+            self.dnd_ok = True
+        except Exception as e:
+            op.log.info(f"[롯데 엑셀] 끌어다 놓기 부품 없음 → 파일 고르기만 ({type(e).__name__})")
+            self.drop_lb.configure(text="롯데택배 엑셀 올리기 — 여기를 눌러 파일 고르기")
+
+    def _on_drop(self, e):
+        self.drop.configure(highlightbackground="#B9C3BE")
+        try:
+            paths = list(self.tk.splitlist(e.data))
+        except Exception:
+            paths = [e.data]
+        self.after(10, lambda: self.upload_lotte(paths))
+        return e.action
+
+    def pick_lotte(self):
+        from tkinter import filedialog
+        paths = filedialog.askopenfilenames(title="롯데택배 엑셀 고르기",
+                                            filetypes=[("엑셀 파일", "*.xlsx *.xlsm *.XLSX *.csv"), ("모든 파일", "*.*")])
+        if paths:
+            self.upload_lotte(list(paths))
+
+    def _show_last_upload(self):
+        S.clean_uploaded()
+        last = S.last_upload()
+        if last:
+            self.drop_sub.configure(text=f"마지막으로 올린 것: {str(last.get('t', '')).replace('T', ' ')[5:16].replace('-', '/')} · "
+                                         f"{last.get('n', 0)}줄 · {last.get('pc', '')} (올린 파일은 '택배발송 파일/롯데엑셀_올림'으로 "
+                                         f"옮기고 {S.LOTTE_KEEP_DAYS}일 뒤 삭제 · 손으로 붙여넣어도 됩니다)")
+        else:
+            self.drop_sub.configure(text=f"올린 파일은 '택배발송 파일/롯데엑셀_올림'으로 옮기고 {S.LOTTE_KEEP_DAYS}일 뒤 삭제합니다 · "
+                                         "손으로 붙여넣어도 됩니다")
+
+    def upload_lotte(self, paths):
+        cfg = self.app.cfg
+        if not S.ship_url(cfg):
+            messagebox.showwarning("롯데 엑셀", "배송 시트 주소가 없습니다. 관리 탭에서 먼저 넣어 주세요.")
+            return
+        files, bad = [], []
+        for p in paths:
+            try:
+                h, rows = S.read_lotte_file(p)
+                files.append((p, h, rows))
+            except Exception as ex:
+                bad.append(f"{os.path.basename(str(p))}: {ex}")
+        if bad:
+            messagebox.showwarning("롯데 엑셀", "읽지 못한 파일:\n\n" + "\n".join(bad))
+        if not files:
+            return
+
+        def check():
+            return [S.upload_lotte(cfg, h, rows, dry=True) for _, h, rows in files]
+
+        def checked(res):
+            would = sum(r.get("would", 0) for r in res)
+            skipped = sum(r.get("skipped", 0) for r in res)
+            names = "\n".join(f"  {os.path.basename(str(p))} · {len(rows)}줄" for p, _, rows in files)
+            if not would:
+                messagebox.showinfo("롯데 엑셀", f"{names}\n\n모든 송장이 이미 배송 시트에 있습니다 (건너뜀 {skipped}줄).\n"
+                                              "파일은 '롯데엑셀_올림' 폴더로 옮깁니다.")
+                for p, _, _ in files:
+                    S.move_uploaded(p)
+                return
+            if not messagebox.askyesno("롯데 엑셀 올리기",
+                                       f"{names}\n\n새로 올릴 줄 {would}개 · 이미 시트에 있어서 건너뛸 줄 {skipped}개\n\n"
+                                       "배송 시트 '롯데택배' 탭 맨 아래에 올릴까요?"):
+                return
+
+            def up():
+                return [S.upload_lotte(cfg, h, rows) for _, h, rows in files]
+
+            def done(res2):
+                added = sum(r.get("added", 0) for r in res2)
+                for p, _, _ in files:
+                    S.move_uploaded(p)
+                S.save_last_upload(", ".join(os.path.basename(str(p)) for p, _, _ in files), added)
+                op.log.info(f"[롯데 엑셀] 배송 시트에 {added}줄 올림 ({len(files)}개 파일)")
+                self._show_last_upload()
+                if messagebox.askyesno("롯데 엑셀", f"{added}줄을 올렸습니다.\n\n바로 [바코드 스캔 불러오기]를 할까요?"):
+                    self.load()
+            self.app.bg(up, done, "배송 시트에 롯데 엑셀 올리는 중...")
+        self.app.bg(check, checked, "배송 시트와 비교하는 중...")
 
     def show_problems(self):
         sc = self.scan

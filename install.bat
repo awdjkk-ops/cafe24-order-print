@@ -3,7 +3,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 where python >nul 2>nul || (echo [ERROR] Python not found. Install Python from python.org with "Add python.exe to PATH" checked. & pause & exit /b 1)
 echo [1/3] Installing packages...
-python -m pip install --upgrade requests reportlab pypdf pillow holidays openpyxl
+python -m pip install --upgrade requests reportlab pypdf pillow holidays openpyxl tkinterdnd2
 if errorlevel 1 (echo [ERROR] Package install failed. Check internet connection. & pause & exit /b 1)
 echo.
 echo [2/3] Removing old files...

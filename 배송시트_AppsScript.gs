@@ -19,7 +19,7 @@
 const LOTTE_SHEET = '롯데택배';
 const SCAN_SHEET = '바코드스캔';
 const PRINT_SHEET = '출력기록';   // 프로그램이 출력한 주문을 적는 탭 (없으면 자동으로 만듦)
-const SCRIPT_VERSION = 2;
+const SCRIPT_VERSION = 3;
 
 function sheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -137,6 +137,65 @@ function out_(e, obj) {
   const json = JSON.stringify(obj);
   if (cb) return ContentService.createTextOutput(cb + '(' + json + ');').setMimeType(ContentService.MimeType.JAVASCRIPT);
   return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** 롯데 엑셀 올리기 (프로그램에서 끌어다 놓기): payload {header:[...], rows:[[...]...]}
+ *  이미 탭에 있는 운송장번호는 건너뜀. dry=1이면 세기만 함. 값 형식(숫자/글자)은 엑셀 그대로 */
+function appendLotte_(payload, dry) {
+  const sh = sheet_(LOTTE_SHEET);
+  const header = payload.header || [];
+  const rows = payload.rows || [];
+  const wi = header.indexOf('운송장번호');
+  if (wi < 0) throw new Error("롯데택배 엑셀이 아닙니다 ('운송장번호' 칸이 없음)");
+  const have = {};
+  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (last > 0 && lastCol > 0) {
+    const vals = sh.getRange(1, 1, last, lastCol).getDisplayValues();
+    let iw = -1;
+    for (let r = 0; r < vals.length; r++) {
+      const k = vals[r].indexOf('운송장번호');
+      if (k >= 0) { iw = k; continue; }
+      if (iw < 0) continue;
+      const w = String(vals[r][iw] || '').replace(/[^0-9]/g, '');
+      if (w) have[w] = true;
+    }
+  }
+  const add = [];
+  let skipped = 0;
+  rows.forEach(function (row) {
+    const w = String(row[wi] == null ? '' : row[wi]).replace(/[^0-9]/g, '');
+    if (!w) return;
+    if (have[w]) { skipped++; return; }
+    have[w] = true;
+    add.push(row);
+  });
+  if (dry || !add.length) return { added: 0, would: add.length, skipped: skipped };
+  const width = header.length;
+  const data = [header].concat(add).map(function (r) {
+    const x = r.slice(0, width);
+    while (x.length < width) x.push('');
+    return x;
+  });
+  if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
+  sh.getRange(sh.getLastRow() + 1, 1, data.length, width).setValues(data);
+  return { added: add.length, skipped: skipped };
+}
+
+function doPost(e) {
+  const p = (e && e.parameter) || {};
+  try {
+    let res;
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (p.action === 'appendLotte') {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(30000);
+      try { res = appendLotte_(body, p.dry === '1'); } finally { lock.releaseLock(); }
+    } else throw new Error('알 수 없는 요청: ' + p.action);
+    res.ok = true;
+    return out_(e, res);
+  } catch (err) {
+    return out_(e, { ok: false, error: String(err && err.message || err) });
+  }
 }
 
 function doGet(e) {

@@ -356,9 +356,9 @@ def review_lines(lines):
 
 
 def fetch_remaining(cfg, token, days=14):
-    """카페24 배송준비중 주문 (송장 없는 같은 받는 분 주문 찾기용) {주문번호: 주문}"""
+    """카페24 배송준비중·배송대기·배송보류 주문 (송장 없는 같은 받는 분 주문·묶음 칸용) {주문번호: 주문}"""
     c = dict(cfg)
-    c["order_status"], c["lookback_days"] = ["N20"], max(int(days), 14)
+    c["order_status"], c["lookback_days"] = ["N20", "N21", "N22"], max(int(days), 14)   # 묶음 칸에 보류·대기도 보여줌
     return {o["order_id"]: o for o in op.fetch_orders(c, token, raw=True) if o.get("canceled") != "T"}
 
 
@@ -453,3 +453,204 @@ def order_ids(scan):
     for lst in bundle_candidates(scan).values():
         ids += [o for o, _ in lst]
     return list(dict.fromkeys(ids))
+
+
+# ---------------------------------------------------------------- 롯데 엑셀 올리기 (끌어다 놓기)
+LOTTE_DONE_DIR = OUT_DIR / "롯데엑셀_올림"
+LOTTE_KEEP_DAYS = 7
+LOTTE_LAST = Path(__file__).resolve().parent / "data" / "lotte_upload.json"
+
+
+def _cell(v):
+    """엑셀 값 → 시트에 넣을 값 (숫자는 숫자 그대로 — 바코드스캔 탭 VLOOKUP이 숫자로 맞춰지게)"""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, (dt.datetime, dt.date)):
+        return v.strftime("%Y-%m-%d %H:%M:%S") if isinstance(v, dt.datetime) and (v.hour or v.minute) else f"{v:%Y-%m-%d}"
+    s = str(v)
+    if re.fullmatch(r"[1-9]\d{0,14}", s.strip()):       # 송장번호·날짜처럼 숫자만 → 숫자 (붙여넣기와 같게, 0으로 시작하는 전화번호는 글자 그대로)
+        return int(s.strip())
+    return s
+
+
+def read_lotte_file(path):
+    """롯데택배 엑셀(.xlsx/.xlsm/.csv) → (머리줄, 줄들). 머리줄이 여러 번 있으면 건너뜀"""
+    path = Path(path)
+    suf = path.suffix.lower()
+    if suf in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=True, data_only=True)
+        raw = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+        wb.close()
+    elif suf == ".csv":
+        data = path.read_bytes()
+        for enc in ("utf-8-sig", "cp949"):
+            try:
+                text = data.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            raise ValueError("파일 글자를 읽지 못했습니다.")
+        raw = list(csv.reader(text.splitlines()))
+    elif suf == ".xls":
+        raise ValueError("예전 엑셀 형식(.xls)입니다. 엑셀에서 열어 '다른 이름으로 저장 → Excel 통합 문서(.xlsx)'로 저장한 뒤 넣어 주세요.")
+    else:
+        raise ValueError("엑셀 파일(.xlsx)만 넣을 수 있습니다.")
+    header, rows = None, []
+    for r in raw:
+        vals = [_cell(v) for v in r]
+        while vals and vals[-1] == "":
+            vals.pop()
+        if not vals:
+            continue
+        if "운송장번호" in [str(v).strip() for v in vals]:
+            if header is None:
+                header = [str(v).strip() for v in vals]
+            continue
+        if header is not None:
+            rows.append(vals)
+    if header is None:
+        raise ValueError("롯데택배 엑셀이 아닙니다 ('운송장번호' 칸이 없음).")
+    wi = header.index("운송장번호")
+    rows = [r for r in rows if len(r) > wi and re.sub(r"\D", "", str(r[wi]))]
+    return header, rows
+
+
+def sheet_post(cfg, action, body, **params):
+    """배송 시트에 큰 자료 보내기 (POST). 응답은 sheet_call과 같은 형식"""
+    import json as _json
+    import requests
+    url = ship_url(cfg)
+    if not url:
+        raise C.SheetError("배송 시트 주소가 없습니다. 관리 탭 '배송 시트 주소'에 넣어 주세요.")
+    last = ""
+    for attempt in range(3):
+        try:
+            r = requests.post(url, params={**params, "action": action}, timeout=(10, 120),
+                              data=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                              headers={"Content-Type": "text/plain; charset=utf-8"})
+        except requests.RequestException as e:
+            last = f"인터넷 연결 오류 ({type(e).__name__})"
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        if r.status_code != 200:
+            last = f"구글 응답 오류 {r.status_code}"
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        text = r.text.strip()
+        m = re.match(r"^[\w.]+\((.*)\);?\s*$", text, re.S)
+        try:
+            data = _json.loads(m.group(1) if m else text)
+        except (ValueError, AttributeError):
+            if "doPost" in text or "<html" in text[:200].lower():
+                raise C.SheetError("배송 시트 Apps Script가 예전 버전입니다. 새 코드를 붙여넣고 '새 버전'으로 다시 배포해 주세요.")
+            last = "응답을 읽을 수 없음"
+            continue
+        if not data.get("ok", False):
+            err = str(data.get("error") or "알 수 없음")
+            if "알 수 없는 요청" in err:
+                err += " — 배송 시트 Apps Script를 새 버전으로 다시 배포해 주세요."
+            raise C.SheetError(f"구글 시트 오류: {err}")
+        return data
+    raise C.SheetError(f"배송 시트 연결 실패: {last}. 잠시 후 다시 시도해 주세요.")
+
+
+def upload_lotte(cfg, header, rows, dry=False):
+    """돌려줌: {'added' 또는 'would': 올릴(올린) 줄 수, 'skipped': 이미 있어서 건너뛴 줄 수}"""
+    return sheet_post(cfg, "appendLotte", {"header": header, "rows": rows}, dry="1" if dry else "0")
+
+
+def move_uploaded(path):
+    """다 올린 파일 → 택배발송 파일/롯데엑셀_올림 (7일 뒤 자동 삭제)"""
+    path = Path(path)
+    LOTTE_DONE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = LOTTE_DONE_DIR / f"{dt.datetime.now():%Y%m%d_%H%M%S}_{path.name}"
+    try:
+        import shutil
+        shutil.move(str(path), str(dst))
+        return dst
+    except OSError as e:
+        op.log.warning(f"[롯데 엑셀] 파일을 옮기지 못함 (그대로 둠): {e}")
+        return None
+
+
+def clean_uploaded():
+    if not LOTTE_DONE_DIR.exists():
+        return
+    cut = time.time() - LOTTE_KEEP_DAYS * 86400
+    for f in LOTTE_DONE_DIR.iterdir():
+        try:
+            if f.is_file() and f.stat().st_mtime < cut:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def save_last_upload(name, n):
+    op.write_json(LOTTE_LAST, {"t": dt.datetime.now().isoformat(timespec="seconds"), "name": name, "n": n,
+                               "pc": pc_name()})
+
+
+def last_upload():
+    return op.read_json(LOTTE_LAST, None)
+
+
+def bundle_panel(lines, orders, remaining, printed):
+    """배송 탭 '묶음배송 확인' 칸: 찍힌 상자 고객 중 배송준비중·보류 주문이 2건 이상인 고객
+    돌려줌: [{'name', 'entries': [{'order','text','tag'}], 'copy'}] (택배 탭 묶음배송 확인과 같은 복사 양식)"""
+    printed = printed or {}
+    out, seen_keys = [], set()
+    groups = {}
+    for ln in lines:
+        groups.setdefault(ln["group"], []).append(ln)
+    for gi, g in groups.items():
+        base = next((orders.get(ln["order"]) for ln in g if ln["role"] == "scan" and orders.get(ln["order"])), None)
+        if not base:
+            continue
+        key = rkey(base)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        entries, ids = [], []
+        for ln in g:
+            if ln["kind"] == "extra" or ln["order"] in ids:
+                continue
+            pr = printed.get(ln["order"])
+            ptxt = f" · {mmdd(pr[0])} 출력" if pr else ""
+            if ln["role"] == "scan":
+                if ln["kind"] == "shipped":
+                    text, tag = "이미 배송됨", "dim"
+                else:
+                    text, tag = f"송장 …{ln['waybill'][-4:]} 찍힘", "ok"
+                    if ln["kind"] == "claim":
+                        text += f" · {ln['status']}"
+                        tag = "warn"
+            elif ln["kind"] == "bundle":
+                text, tag = f"송장 …{ln['own_wb'][-4:]} 안 찍힘{' · 다른 날 송장' if ln.get('other_day') else ''}{ptxt}", "warn"
+            elif ln["kind"] == "nowb":
+                text, tag = f"송장 없음{ptxt or ' · 출력 기록 없음'}", "warn"
+            elif ln["kind"] == "conflict":
+                text, tag = f"{ln['place']} · 같은 송장 불가 → 자체배송", "hold"
+            else:
+                text, tag = ln["note"] or ln["status"], "dim"
+            entries.append({"order": ln["order"], "text": text, "tag": tag})
+            ids.append(ln["order"])
+        for oid, o in remaining.items():
+            if oid in ids or rkey(o) != key:
+                continue
+            sts = sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))
+            pr = printed.get(oid)
+            entries.append({"order": oid, "text": f"{' · '.join(sts)} · 이전 주문{' · ' + mmdd(pr[0]) + ' 출력' if pr else ''}",
+                            "tag": "hold"})
+            ids.append(oid)
+        if len(entries) >= 2:
+            name = ((base.get("receivers") or [{}])[0] or {}).get("name") or g[0]["name"]
+            out.append({"name": name, "entries": entries, "copy": f"{name} / {len(ids)}건 묶음 / " + " / ".join(ids)})
+    return out
