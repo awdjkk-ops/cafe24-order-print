@@ -656,7 +656,7 @@ class AdminTab(ttk.Frame):
             ver = int(r.get("version") or 0)
             if miss:
                 self.ship_lb.configure(text=f"연결됨 · 하지만 탭이 없습니다: {', '.join(miss)} (탭 이름 확인)", foreground="#C62828")
-            elif ver < 4:
+            elif ver < 5:
                 self.ship_lb.configure(text=f"연결됨 · Apps Script가 예전 버전(v{ver})입니다 → 새 코드를 붙여넣고 '새 버전'으로 배포해 주세요",
                                        foreground="#B25B00")
             elif not r.get("cleanup"):

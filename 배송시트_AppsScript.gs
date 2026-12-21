@@ -13,8 +13,10 @@
  *
  * 롯데택배 탭: 롯데택배에서 받은 엑셀을 머리줄째 그대로 아래로 계속 붙여넣기 (프로그램에서 끌어다 놓기도 가능)
  *   (운송장번호, 상품명(=카페24 주문번호), 수하인명, 수하인기본주소, 집하일자 칸만 머리줄 이름으로 찾아 읽음)
- * 바코드스캔 탭: A칸 = 날짜 줄과 스캔한 송장번호, B칸 = 프로그램이 적는 처리 결과
- *   (E~H칸 VLOOKUP 등은 자유롭게 써도 됩니다)
+ * 바코드스캔 탭: A칸 = 날짜 줄과 스캔한 송장번호 (B칸부터 VLOOKUP 등은 자유롭게)
+ *   + 머리줄(1행)에 '처리결과'·'스캔시각' 칸 — 없으면 비어 있는 다음 칸에 자동으로 만듦
+ *     처리결과: 프로그램이 적는 처리 결과 / 스캔시각: A칸에 찍는 순간 자동 기록 (발송 건수 날짜 기준)
+ *     이 두 칸은 이름만 그대로 두면 위치가 바뀌어도 됩니다
  * 출력기록 탭: 주문서를 출력한 PC가 주문번호·출력 시각·PC를 적음 (자동으로 만들어짐)
  * 일별발송 탭: 정리로 지운 날짜의 발송 건수 (날짜, 건수) — 지우지 않음 (자동으로 만들어짐)
  */
@@ -24,7 +26,9 @@ const SCAN_SHEET = '바코드스캔';
 const PRINT_SHEET = '출력기록';
 const DAILY_SHEET = '일별발송';
 const KEEP_MONTHS = 3;
-const SCRIPT_VERSION = 4;
+const SCRIPT_VERSION = 5;
+const RESULT_HEAD = '처리결과';   // 바코드스캔 탭: 프로그램이 처리 결과를 적는 칸 (A~E 스캔·VLOOKUP 칸은 건드리지 않음)
+const TIME_HEAD = '스캔시각';     // 바코드스캔 탭: A칸에 찍는 순간 자동으로 적히는 날짜·시각
 const NEED = ['운송장번호', '상품명', '수하인명', '수하인기본주소', '집하일자', '자료등록일'];
 
 function sheet_(name) {
@@ -123,23 +127,73 @@ function listLotte_(days) {
   return { items: out, header: header || lotteHeaders_(sh).length > 0 };
 }
 
-/** B칸이 비었거나 '엑셀 만듦'인 스캔 줄 (아래부터 읽고, 처리 끝난 줄이 3000개 이어지면 멈춤) */
+/** 바코드스캔 탭의 '처리결과'·'스캔시각' 칸 번호 (없으면 머리줄 오른쪽 빈 칸에 만듦) */
+function scanCols_(sh) {
+  const lastCol = Math.max(1, sh.getLastColumn());
+  const head = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+  let rc = head.indexOf(RESULT_HEAD) + 1, tc = head.indexOf(TIME_HEAD) + 1;
+  let next = 1;
+  for (let i = head.length - 1; i >= 0; i--) { if (String(head[i]).trim()) { next = i + 2; break; } }
+  next = Math.max(next, 2);
+  if (!rc) {
+    rc = next;
+    if (sh.getMaxColumns() < rc) sh.insertColumnsAfter(sh.getMaxColumns(), rc - sh.getMaxColumns());
+    sh.getRange(1, rc).setValue(RESULT_HEAD);
+    next = rc + 1;
+  }
+  if (!tc) {
+    tc = Math.max(next, rc + 1);
+    if (sh.getMaxColumns() < tc) sh.insertColumnsAfter(sh.getMaxColumns(), tc - sh.getMaxColumns());
+    sh.getRange(1, tc).setValue(TIME_HEAD);
+  }
+  return { r: rc, t: tc };
+}
+
+/** 단순 트리거: 바코드스캔 탭 A칸에 찍으면(붙여넣기 포함) 그 줄 '스캔시각'에 날짜·시각 기록 */
+function onEdit(e) {
+  try {
+    const rg = e && e.range;
+    if (!rg) return;
+    const sh = rg.getSheet();
+    if (sh.getName() !== SCAN_SHEET || rg.getColumn() !== 1) return;
+    const r0 = Math.max(2, rg.getRow()), r1 = rg.getRow() + rg.getNumRows() - 1;
+    if (r1 < r0) return;
+    const cols = scanCols_(sh);
+    const a = sh.getRange(r0, 1, r1 - r0 + 1, 1).getDisplayValues();
+    const tcell = sh.getRange(r0, cols.t, r1 - r0 + 1, 1);
+    const t = tcell.getDisplayValues();
+    const now = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd HH:mm:ss');
+    let changed = false;
+    const out = t.map(function (v, i) {
+      if (String(a[i][0]).trim() && !String(v[0]).trim()) { changed = true; return [now]; }
+      if (!String(a[i][0]).trim()) return [''];
+      return [v[0]];
+    });
+    if (changed) tcell.setValues(out);
+  } catch (err) {
+    // 기록 실패해도 스캔은 그대로
+  }
+}
+
+/** '처리결과' 칸이 비었거나 '엑셀 만듦'인 스캔 줄 (아래부터 읽고, 처리 끝난 줄이 3000개 이어지면 멈춤) */
 function listScans_() {
   const sh = sheet_(SCAN_SHEET);
   const last = sh.getLastRow();
   if (last < 1) return { items: [] };
+  const rc = scanCols_(sh).r;
   const out = [];
   let done = 0;
   for (let end = last; end >= 1; end -= 1000) {
     const start = Math.max(1, end - 999);
-    const vals = sh.getRange(start, 1, end - start + 1, 2).getDisplayValues();
+    const vals = sh.getRange(start, 1, end - start + 1, 1).getDisplayValues();
+    const res = sh.getRange(start, rc, end - start + 1, 1).getDisplayValues();
     for (let i = vals.length - 1; i >= 0; i--) {
       const a = String(vals[i][0] || '').trim();
-      const b = String(vals[i][1] || '').trim();
+      const b = String(res[i][0] || '').trim();
       if (!a) continue;
       if (b && b.indexOf('엑셀 만듦') !== 0) {
         if (/^\d{12}$/.test(a.replace(/\s/g, ''))) done++;
-        if (done >= 3000) { out.reverse(); return { items: out }; }
+        if (done >= 3000) { out.reverse(); return { items: out, rc: rc }; }
         continue;
       }
       if (/^\d{12}$/.test(a.replace(/\s/g, ''))) done = 0;
@@ -147,12 +201,13 @@ function listScans_() {
     }
   }
   out.reverse();
-  return { items: out };
+  return { items: out, rc: rc };
 }
 
-/** rows: "3-7,10,12-13" 형식, text: B칸에 적을 글 */
+/** rows: "3-7,10,12-13" 형식, text: '처리결과' 칸에 적을 글 */
 function markScans_(rows, text) {
   const sh = sheet_(SCAN_SHEET);
+  const rc = scanCols_(sh).r;
   let n = 0;
   String(rows || '').split(',').forEach(function (part) {
     part = part.trim();
@@ -162,7 +217,7 @@ function markScans_(rows, text) {
     if (!(a > 0) || !(b >= a)) return;
     const vals = [];
     for (let i = a; i <= b; i++) vals.push([text]);
-    sh.getRange(a, 2, b - a + 1, 1).setValues(vals);
+    sh.getRange(a, rc, b - a + 1, 1).setValues(vals);
     n += b - a + 1;
   });
   return { marked: n };
@@ -244,7 +299,9 @@ function appendLotte_(payload, dry) {
 function scanDays_(sh) {
   const last = sh.getLastRow();
   if (last < 1) return [];
-  const vals = sh.getRange(1, 1, last, 2).getDisplayValues();
+  const tcol = scanCols_(sh).t;
+  const vals = sh.getRange(1, 1, last, 1).getDisplayValues();
+  const tv = sh.getRange(1, tcol, last, 1).getDisplayValues();
   const out = [], seen = {};
   let cur = '';
   for (let i = 0; i < vals.length; i++) {
@@ -252,9 +309,10 @@ function scanDays_(sh) {
     if (!a) continue;
     const digits = a.replace(/\s/g, '');
     if (/^\d{12}$/.test(digits)) {
-      if (!cur || seen[digits]) continue;
+      const d = ymd_(tv[i][0]) || cur;          // 스캔시각이 있으면 그 날짜, 없으면 위쪽 날짜 줄
+      if (!d || seen[digits]) continue;
       seen[digits] = true;
-      out.push({ d: cur, w: digits, row: i + 1, b: vals[i][1] });
+      out.push({ d: d, w: digits, row: i + 1 });
     } else if (/\d{4}\D{1,3}\d{1,2}\D{1,3}\d{1,2}/.test(a)) {
       cur = ymd_(a);
     }
@@ -354,22 +412,28 @@ function monthlyCleanup() {
     const sh = sheet_(SCAN_SHEET);
     const last = sh.getLastRow();
     if (last >= 1) {
-      const vals = sh.getRange(1, 1, last, 2).getDisplayValues();
+      const tcol = scanCols_(sh).t;
+      const vals = sh.getRange(1, 1, last, 1).getDisplayValues();
+      const tv = sh.getRange(1, tcol, last, 1).getDisplayValues();
       const counts = {}, seen = {};
       const del = [];
       let cur = '', curRow = 0, keepDay = false;
       const dayRows = {};
       for (let i = 0; i < vals.length; i++) {
-        const a = String(vals[i][0] || '').trim(), b = String(vals[i][1] || '').trim();
+        const a = String(vals[i][0] || '').trim();
         const digits = a.replace(/\s/g, '');
         if (/\d{4}\D{1,3}\d{1,2}\D{1,3}\d{1,2}/.test(a) && !/^\d{12}$/.test(digits)) {
           cur = ymd_(a); curRow = i + 1;
           dayRows[curRow] = cur;
           continue;
         }
-        if (!cur || cur >= cut) continue;
+        const d = ymd_(tv[i][0]) || cur;            // 스캔시각 우선
+        if (!d || d >= cut) {
+          if (d && curRow && dayRows[curRow] && dayRows[curRow] < cut) dayRows[curRow] = 'KEEP';   // 남는 줄이 있는 날짜 줄은 남김
+          continue;
+        }
         if (/^\d{12}$/.test(digits)) {
-          if (!seen[digits]) { seen[digits] = true; counts[cur] = (counts[cur] || 0) + 1; }
+          if (!seen[digits]) { seen[digits] = true; counts[d] = (counts[d] || 0) + 1; }
           del.push(i + 1);                              // 3개월 지난 줄은 처리 여부와 상관없이 지움 (건수는 위에서 남김)
         } else if (a) {
           del.push(i + 1);                              // 잘못 찍힌 번호 등

@@ -46,7 +46,7 @@ class ShipTab(ttk.Frame):
         top.grid(row=0, column=0, sticky="nswe")
         self._count_box(r1)
         hint(top, "배송 시트의 '롯데택배' 탭(위 칸에 끌어다 놓거나 직접 붙여넣기)과 '바코드스캔' 탭(A칸에 찍은 송장)을 읽어, "
-                  "찍힌 상자의 카페24 주문 중 '배송준비중' 품목만 배송 처리합니다. 처리가 끝난 스캔 줄은 B칸에 결과가 적혀 "
+                  "찍힌 상자의 카페24 주문 중 '배송준비중' 품목만 배송 처리합니다. 처리가 끝난 스캔 줄은 '처리결과' 칸(VLOOKUP 칸 오른쪽)에 결과가 적혀 "
                   "다음부터 나오지 않습니다. 두 PC에서 함께 써도 이미 배송된 주문은 건너뜁니다.",
              row=0, column=0, columnspan=6, sticky="w", pady=(0, 8), wrap=560)
         ttk.Label(top, text="롯데 자료 읽을 기간: 최근").grid(row=1, column=0, sticky="w")
@@ -556,7 +556,7 @@ class ShipTab(ttk.Frame):
 
     # ---------------------------------------------------------------- 처리
     def _after(self, done_orders, mark_text):
-        """처리한 주문 표시 + 시트 B칸에 결과 기록"""
+        """처리한 주문 표시 + 시트 '처리결과' 칸에 결과 기록"""
         cfg, sc = self.app.cfg, self.scan
         rows, shipped_rows = S.rows_to_mark(sc, self.lines, done_orders)
         bad, other = list(sc["bad"]), [r for rs in sc["other_wb"].values() for r in rs]
@@ -571,7 +571,7 @@ class ShipTab(ttk.Frame):
             S.mark_rows(cfg, bad, "잘못 찍힘(무시)")
             S.mark_rows(cfg, other, "카페24 아님(무시)")
             return n
-        self.app.bg(work, lambda n: self.app.flash(f"바코드스캔 탭 {n}줄 B칸에 결과({mark_text})를 적었습니다."),
+        self.app.bg(work, lambda n: self.app.flash(f"바코드스캔 탭 {n}줄 '처리결과' 칸에 결과({mark_text})를 적었습니다."),
                     "배송 시트에 결과 적는 중...", busy=False)
 
     def make_csv(self):

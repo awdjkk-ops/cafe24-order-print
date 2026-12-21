@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """배송 처리 (배송 탭)
 - 배송 시트(구글): '롯데택배' 탭 = 롯데 엑셀(운송장번호 ↔ 상품명 칸의 카페24 주문번호),
-                   '바코드스캔' 탭 = A칸 스캔, B칸 처리 결과
+                   '바코드스캔' 탭 = A칸 스캔 (B~E칸 VLOOKUP 등은 사용자 칸, 건드리지 않음),
+                   머리줄 '처리결과' 칸 = 처리 결과, '스캔시각' 칸 = 찍은 시각(Apps Script가 자동 기록)
 - 스캔된 송장의 카페24 주문 중 '배송준비중' 품목만 → 카페24 일괄배송 CSV(주문번호, 품목별 주문번호, 운송장번호)
 """
 import csv
@@ -54,6 +55,11 @@ def load_sheet(cfg, days):
         raise C.SheetError("배송 시트 주소가 없습니다. 관리 탭 '배송 시트 주소'에 넣어 주세요.")
     lotte = C.sheet_call(url, "listLotte", retries=2, days=int(days))
     scans = C.sheet_call(url, "listScans", retries=2)
+    if "rc" not in scans:
+        # 예전 Apps Script(v4 이하)는 B칸에 결과를 적어 VLOOKUP 칸을 덮어씀 → 새 버전 배포 전엔 진행 안 함
+        raise RuntimeError("배송 시트의 Apps Script가 예전 버전입니다.\n"
+                           "B칸(VLOOKUP)을 덮어쓰지 않도록 바뀐 새 코드를 붙여넣고 '새 버전'으로 배포한 뒤 다시 해 주세요.\n"
+                           "(관리 탭 → 배송 시트 → 연결 확인에서 버전을 볼 수 있습니다)")
     return lotte.get("items", []), scans.get("items", []), lotte.get("header", True)
 
 
@@ -423,7 +429,7 @@ def write_csv(lines, path=None):
 
 
 def rows_to_mark(scan, lines, done_orders):
-    """시트 B칸에 적을 줄. 돌려줌: (이번에 처리한 송장 줄, 이미 배송돼 끝난 송장 줄)
+    """시트 '처리결과' 칸에 적을 줄. 돌려줌: (이번에 처리한 송장 줄, 이미 배송돼 끝난 송장 줄)
     - 송장의 주문이 모두 이번 처리·이미 배송·추가 상자·묶음 후보면 그 송장 줄 전부
     - 이번 처리 없이 모두 이미 배송된 송장은 '배송 확인'으로 (엑셀만 만들었던 줄이 계속 나오지 않게)"""
     by_wb = {}
