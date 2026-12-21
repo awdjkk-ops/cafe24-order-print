@@ -486,7 +486,9 @@ def read_lotte_file(path):
     if suf in (".xlsx", ".xlsm"):
         from openpyxl import load_workbook
         wb = load_workbook(path, read_only=True, data_only=True)
-        raw = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+        ws = wb.worksheets[0]
+        ws.reset_dimensions()          # 롯데 엑셀은 크기 정보가 'A1:A1'로 잘못 적혀 있어 첫 칸만 읽히는 문제 방지
+        raw = [list(r) for r in ws.iter_rows(values_only=True)]
         wb.close()
     elif suf == ".csv":
         data = path.read_bytes()

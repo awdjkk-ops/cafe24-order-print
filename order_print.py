@@ -832,6 +832,7 @@ def read_handmade_file(path):
     if path.suffix.lower() in (".xlsx", ".xlsm"):
         from openpyxl import load_workbook
         ws = load_workbook(path, read_only=True, data_only=True).worksheets[0]
+        ws.reset_dimensions()          # 크기 정보가 잘못 적힌 엑셀도 끝까지 읽기
         lines = []
         for r in ws.iter_rows(values_only=True):
             a = "" if not r or r[0] is None else str(r[0]).strip()
