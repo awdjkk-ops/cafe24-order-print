@@ -110,7 +110,7 @@ class ShipTab(ttk.Frame):
         bp = ttk.LabelFrame(body, text=" 묶음배송 확인 ", padding=8, width=330, height=430)
         bp.grid(row=0, column=1, sticky="nsew", padx=(10, 0)); bp.grid_propagate(False)
         bp.columnconfigure(0, weight=1); bp.rowconfigure(1, weight=1)
-        ttk.Label(bp, text="찍힌 상자 고객 중 배송준비중·보류 주문이 2건 이상인 고객", style="Hint.TLabel",
+        ttk.Label(bp, text="찍힌 상자 고객 중 아직 배송 안 된 주문이 있는 고객", style="Hint.TLabel",
                   wraplength=300).grid(row=0, column=0, columnspan=2, sticky="w")
         self.bt = T.text_box(tk.Text(bp, width=20, height=10, wrap="word", font=T.f(10)))
         self.bt.grid(row=1, column=0, sticky="nsew", pady=(4, 4))
@@ -429,7 +429,7 @@ class ShipTab(ttk.Frame):
         if not self.lines:
             t.insert("end", "[바코드 스캔 불러오기]를 누르면 여기에 보입니다.", "dim")
         elif not groups:
-            t.insert("end", "찍힌 상자 고객 중 묶음으로 보낼 주문이 있는 고객이 없습니다.", "dim")
+            t.insert("end", "찍힌 상자 고객 중 아직 배송 안 된 주문이 있는 고객이 없습니다.", "dim")
         copies = []
         for g in groups:
             t.insert("end", f"{g['name']} · {len(g['entries'])}건\n", "name")
@@ -558,7 +558,7 @@ class ShipTab(ttk.Frame):
     def _after(self, done_orders, mark_text):
         """처리한 주문 표시 + 시트 '처리결과' 칸에 결과 기록"""
         cfg, sc = self.app.cfg, self.scan
-        rows, shipped_rows = S.rows_to_mark(sc, self.lines, done_orders)
+        rows, old_rows = S.rows_to_mark(sc, self.lines, done_orders)
         bad, other = list(sc["bad"]), [r for rs in sc["other_wb"].values() for r in rs]
         for ln in self.lines:
             if ln["order"] in done_orders:
@@ -567,7 +567,8 @@ class ShipTab(ttk.Frame):
 
         def work():
             n = S.mark_rows(cfg, rows, S.stamp(mark_text))
-            S.mark_rows(cfg, shipped_rows, S.stamp("배송 확인"))
+            for text, rs in old_rows.items():
+                S.mark_rows(cfg, rs, S.stamp(text))
             S.mark_rows(cfg, bad, "잘못 찍힘(무시)")
             S.mark_rows(cfg, other, "카페24 아님(무시)")
             return n
@@ -623,8 +624,45 @@ class ShipTab(ttk.Frame):
         if ln.get("own_wb"):
             m.add_command(label=f"이 주문의 원래 송장 복사  · {ln['own_wb']}", command=lambda: self._copy(ln["own_wb"], "송장번호"))
         m.add_separator()
+        m.add_command(label=f"목록에서 빼기  · 송장 {ln['waybill']}", command=lambda: self.exclude(ln))
+        m.add_separator()
         m.add_command(label="확인 창 다시 열기", command=self.open_review)
         m.tk_popup(e.x_root, e.y_root)
+
+    def exclude(self, ln, after=None):
+        """송장 하나를 목록에서 빼기 — 시트 '처리결과' 칸에 적어서 다른 PC에서도 안 나오게"""
+        wb = ln["waybill"]
+        info = (self.scan or {}).get("waybills", {}).get(wb)
+        if not info or not info.get("rows"):
+            messagebox.showinfo("목록에서 빼기", "이 줄은 시트에서 찾을 스캔 줄이 없습니다.")
+            return
+        orders = list(dict.fromkeys(x["order"] for x in self.lines if x["waybill"] == wb))
+        msg = (f"송장 {wb}을(를) 목록에서 뺄까요?\n\n같이 빠지는 주문: {', '.join(orders)}\n\n"
+               f"배송 시트 바코드스캔 탭의 스캔 줄 {len(info['rows'])}개 '처리결과' 칸에 '목록에서 뺌'이 적혀 "
+               "다른 PC에서도 더 이상 나오지 않습니다.\n(시트에서 그 글을 지우면 다시 나옵니다)")
+        if not messagebox.askyesno("목록에서 빼기", msg, parent=self.winfo_toplevel() if after is None else after[0]):
+            return
+        cfg, rows, text = self.app.cfg, list(info["rows"]), S.stamp("목록에서 뺌")
+
+        def work():
+            try:
+                return ("ok", S.mark_rows(cfg, rows, text))
+            except Exception as e:
+                return ("err", e)
+
+        def done(r):
+            if r[0] != "ok":
+                messagebox.showerror("목록에서 빼기", f"배송 시트에 적지 못해서 빼지 않았습니다.\n잠시 뒤 다시 해 주세요.\n\n{r[1]}")
+                return
+            self.lines = [x for x in self.lines if x["waybill"] != wb]
+            self.scan["waybills"].pop(wb, None)
+            self.bundle = [g for g in (self.bundle or []) if not any(e["order"] in orders for e in g["entries"])]
+            self._draw()
+            op.log.info(f"[배송] 목록에서 뺌: 송장 {wb} (주문 {', '.join(orders)})")
+            self.app.flash(f"송장 {wb}을(를) 목록에서 뺐습니다 (시트에 기록함).")
+            if after:
+                after[1]()
+        self.app.bg(work, done, "배송 시트에 적는 중...")
 
     def _copy(self, text, what):
         self.clipboard_clear(); self.clipboard_append(text); self.update()
@@ -688,6 +726,8 @@ class ReviewDialog(tk.Toplevel):
                     mark, note = "⊘", ln["note"]
                 elif ln["kind"] in ("shipped", "extra", "wait", "err", "done"):
                     mark, note, fg = "–", ln["note"], "#9A9A9A"
+                elif not ln["items"]:
+                    mark, note = "·", ln["note"] + "  (오른쪽 클릭 → 목록에서 빼기)"
                 else:
                     mark, note = ("☑" if ln["check"] else "☐"), ln["note"]
                     if ln["kind"] == "claim" and ln["role"] == "scan" and key != "claim":
@@ -695,10 +735,13 @@ class ReviewDialog(tk.Toplevel):
                 lb = tk.Label(body, text=mark, bg=bg, fg=fg, width=3, font=T.f(11),
                               cursor="hand2" if mark in ("☑", "☐") else "")
                 lb.grid(row=r, column=0, sticky="nsew")
-                tk.Label(body, text=ln["order"], bg=bg, fg=fg, anchor="w", padx=6, font=T.f(10)).grid(
-                    row=r, column=1, sticky="nsew")
-                tk.Label(body, text=note, bg=bg, fg=fg, anchor="w", padx=6, font=T.f(10), wraplength=430,
-                         justify="left").grid(row=r, column=2, sticky="nsew")
+                l1 = tk.Label(body, text=ln["order"], bg=bg, fg=fg, anchor="w", padx=6, font=T.f(10))
+                l1.grid(row=r, column=1, sticky="nsew")
+                l2 = tk.Label(body, text=note, bg=bg, fg=fg, anchor="w", padx=6, font=T.f(10), wraplength=430,
+                              justify="left")
+                l2.grid(row=r, column=2, sticky="nsew")
+                for w in (lb, l1, l2):
+                    w.bind("<Button-3>", lambda e, ln=ln: self.menu(e, ln))
                 if ln["kind"] == "conflict":
                     ttk.Button(body, text="복사", width=5, command=lambda o=ln["order"]: tab._copy(o, "주문번호")).grid(
                         row=r, column=3, padx=(4, 0), pady=1)
@@ -720,6 +763,26 @@ class ReviewDialog(tk.Toplevel):
         self.geometry(f"+{max(0, x)}+{max(0, app.winfo_rooty() + 60)}")
         self.grab_set()
         self.focus_set()
+
+    def menu(self, e, ln):
+        m = tk.Menu(self, tearoff=0, font=T.f(10))
+        m.add_command(label=f"주문번호 복사  · {ln['order']}", command=lambda: self.tab._copy(ln["order"], "주문번호"))
+        m.add_separator()
+        m.add_command(label=f"목록에서 빼기  · 송장 {ln['waybill']}", command=lambda: self.exclude(ln))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def exclude(self, ln):
+        # 지금까지 누른 체크는 먼저 표에 반영하고, 빼고 나면 창을 새로 염
+        for x in self.lines:
+            if id(x) in self.marks:
+                x["check"] = self.state_[id(x)]
+        tab = self.tab
+
+        def reopen():
+            if self.winfo_exists():
+                self.destroy()
+            tab.open_review()
+        tab.exclude(ln, after=(self, reopen))
 
     def flip(self, ln):
         self.state_[id(ln)] = not self.state_[id(ln)]

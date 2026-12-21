@@ -237,6 +237,7 @@ def plan(scan, orders, remaining=None, printed=None):
     kind: ok 배송 / claim 취소·반품 신청 / bundle 묶음 후보(송장 있음, 기본 체크) / nowb 송장 없는 같은 받는 분 주문
     (기본 해제) / conflict 네이버페이↔스마트스토어라 같은 송장 불가(자체배송) / shipped·extra·wait 건너뜀 / err"""
     printed = printed or {}
+    pknown = bool(printed)          # 출력 기록이 하나도 없으면 (출력 PC가 아직 안 보냄) '모름'
     remaining = remaining or {}
     lotte_orders = {o for e in scan["lotte"].values() for o in e["orders"]}
     groups, owner, used = [], {}, set()
@@ -285,12 +286,16 @@ def plan(scan, orders, remaining=None, printed=None):
                 if ln["excel"]:
                     notes.append("엑셀 만들었지만 아직 배송준비중 (업로드 확인)")
                 ln["note"] = " / ".join(notes)
-            elif any(s in SHIPPED for s in sts) and all(s in SHIPPED or s.startswith("C4") for s in sts):
-                ln.update(kind="shipped", note="이미 배송됨 (건너뜀)")
+            elif any(s in SHIPPED for s in sts) and all(s in SHIPPED or s[:1] in ("C", "R", "E") for s in sts):
+                if claim:   # 나머지 품목은 이미 나갔고, 남은 건 취소·반품 진행 중 → 할 일 없음
+                    ln.update(kind="shipped", mark="배송 확인 (취소·반품 진행 품목 있음)",
+                              note=f"이미 배송됨 · {'·'.join(sorted(set(st_name(s) for s in claim)))} 품목 있음 (건너뜀)")
+                else:
+                    ln.update(kind="shipped", note="이미 배송됨 (건너뜀)")
             elif claim:
                 ln.update(kind="claim", note=f"{'·'.join(sorted(set(st_name(s) for s in claim)))} — 배송할 품목 없음")
             elif o.get("canceled") == "T" or (sts and all(s.startswith("C4") for s in sts)):
-                ln.update(kind="shipped", note="취소된 주문 (건너뜀)")
+                ln.update(kind="shipped", mark="취소됨", note="취소된 주문 (건너뜀)")
             else:
                 ln.update(kind="wait", note="배송준비중 품목 없음 (건너뜀)")
             g.append(ln)
@@ -321,7 +326,8 @@ def plan(scan, orders, remaining=None, printed=None):
                     continue
                 used.add(oid)
                 pr = printed.get(oid)
-                ptxt = f"{mmdd(pr[0])} 출력함({pr[1]})" if pr else "출력 기록 없음 — 아직 안 뽑았을 수 있음"
+                ptxt = (f"{mmdd(pr[0])} 출력함({pr[1]})" if pr else
+                        "출력 기록 없음 — 아직 안 뽑았을 수 있음" if pknown else "출력 여부 모름(출력 기록 없음)")
                 ln = _line(waybill=w, order=oid, name=((o.get("receivers") or [{}])[0] or {}).get("name") or "",
                            items=ship_items(o), rows=info["rows"], group=gi, place=place_name(o), role="cand",
                            printed=bool(pr),
@@ -429,13 +435,13 @@ def write_csv(lines, path=None):
 
 
 def rows_to_mark(scan, lines, done_orders):
-    """시트 '처리결과' 칸에 적을 줄. 돌려줌: (이번에 처리한 송장 줄, 이미 배송돼 끝난 송장 줄)
+    """시트 '처리결과' 칸에 적을 줄. 돌려줌: (이번에 처리한 송장 줄, {적을 글: 이미 끝난 송장 줄})
     - 송장의 주문이 모두 이번 처리·이미 배송·추가 상자·묶음 후보면 그 송장 줄 전부
-    - 이번 처리 없이 모두 이미 배송된 송장은 '배송 확인'으로 (엑셀만 만들었던 줄이 계속 나오지 않게)"""
+    - 이번 처리 없이 끝난 송장: 모두 취소면 '취소됨', 취소·반품 진행 품목이 있으면 그 표시, 아니면 '배송 확인'"""
     by_wb = {}
     for ln in lines:
         by_wb.setdefault(ln["waybill"], []).append(ln)
-    now, old = [], []
+    now, old = [], {}
     for w, lns in by_wb.items():
         if w not in scan["waybills"]:
             continue
@@ -445,7 +451,12 @@ def rows_to_mark(scan, lines, done_orders):
         if any(ln["order"] in done_orders for ln in lns):
             now.extend(scan["waybills"][w]["rows"])
         else:
-            old.extend(scan["waybills"][w]["rows"])
+            marks = [ln.get("mark") for ln in lns if ln["role"] == "scan" and ln["kind"] == "shipped"]
+            if marks and all(m == "취소됨" for m in marks):
+                text = "취소됨"
+            else:
+                text = next((m for m in marks if m and m != "취소됨"), "배송 확인")
+            old.setdefault(text, []).extend(scan["waybills"][w]["rows"])
     return now, old
 
 
@@ -611,7 +622,7 @@ def last_upload():
 
 
 def bundle_panel(lines, orders, remaining, printed):
-    """배송 탭 '묶음배송 확인' 칸: 찍힌 상자 고객 중 배송준비중·보류 주문이 2건 이상인 고객
+    """배송 탭 '묶음배송 확인' 칸: 찍힌 상자 고객 중 아직 배송 안 된 주문(배송준비중·대기·보류)이 있는 고객
     돌려줌: [{'name', 'entries': [{'order','text','tag'}], 'copy'}] (택배 탭 묶음배송 확인과 같은 복사 양식)"""
     printed = printed or {}
     out, seen_keys = [], set()
@@ -655,8 +666,13 @@ def bundle_panel(lines, orders, remaining, printed):
                 continue
             sts = sorted(set(st_name(i.get("order_status")) for i in o.get("items") or []))
             pr = printed.get(oid)
-            entries.append({"order": oid, "text": f"{' · '.join(sts)} · 이전 주문{' · ' + mmdd(pr[0]) + ' 출력' if pr else ''}",
-                            "tag": "hold"})
+            ptxt = f"{mmdd(pr[0])} 출력" if pr else ("출력 기록 없음" if printed else "출력 여부 모름")
+            scanned = [orders.get(x["order"]) for x in g if x["role"] == "scan" and orders.get(x["order"])]
+            if any(conflict(so, o) for so in scanned):
+                text, tag = f"{' · '.join(sts)} · {place_name(o)} — 같은 상자로 보냈으면 카페24에서 자체배송 처리", "hold"
+            else:
+                text, tag = f"{' · '.join(sts)} · 남은 주문 · {mmdd(o.get('order_date'))} 주문 · {ptxt}", "hold"
+            entries.append({"order": oid, "text": text, "tag": tag})
             ids.append(oid)
         if len(entries) >= 2:
             name = ((base.get("receivers") or [{}])[0] or {}).get("name") or g[0]["name"]
