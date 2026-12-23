@@ -37,7 +37,7 @@ class AdminTab(ttk.Frame):
         # 1. 카페24 연결
         f = ttk.LabelFrame(left, text=" 카페24 연결 ", padding=10); f.grid(row=0, column=0, sticky="we")
         self.auth_lb = ttk.Label(f, text=""); self.auth_lb.grid(row=0, column=0, columnspan=3, sticky="w")
-        hint(f, "인증이 만료되었거나, 앱 권한을 바꿨을 때만 다시 인증하면 됩니다.\n"
+        hint(f, "인증이 만료되었거나, 앱 권한을 바꿨을 때만 다시 인증하면 됩니다. (배송 탭 '바로 배송 처리'는 '주문 쓰기' 권한이 든 인증 필요)\n"
                 "① [브라우저 열기]를 누르고 쇼핑몰 '대표운영자' 계정으로 로그인해 앱을 승인합니다.\n"
                 "② 쇼핑몰 화면으로 이동하면 주소창 전체를 복사해 아래 칸에 붙여넣고 [인증 완료]를 누릅니다. (1분 이내)",
              row=1, column=0, columnspan=3, sticky="w", pady=(4, 6))
@@ -531,6 +531,8 @@ class AdminTab(ttk.Frame):
 
     def refresh(self):
         st, txt = op.token_status()
+        if st == "ok" and op.has_scope("mall.write_order") is not True:
+            st, txt = "warn", txt + " · '주문 쓰기' 권한 없음 → 바로 배송 처리를 쓰려면 다시 인증"
         self.auth_lb.configure(text=f"상태: {txt}", foreground={"ok": "#1B7F3B", "warn": "#B25B00", "bad": "#C62828"}[st])
         cfg = self.app.cfg or {}
         self.sumatra_lb.configure(

@@ -26,7 +26,7 @@ const SCAN_SHEET = '바코드스캔';
 const PRINT_SHEET = '출력기록';
 const DAILY_SHEET = '일별발송';
 const KEEP_MONTHS = 3;
-const SCRIPT_VERSION = 5;
+const SCRIPT_VERSION = 6;
 const RESULT_HEAD = '처리결과';   // 바코드스캔 탭: 프로그램이 처리 결과를 적는 칸 (A~E 스캔·VLOOKUP 칸은 건드리지 않음)
 const TIME_HEAD = '스캔시각';     // 바코드스캔 탭: A칸에 찍는 순간 자동으로 적히는 날짜·시각
 const NEED = ['운송장번호', '상품명', '수하인명', '수하인기본주소', '집하일자', '자료등록일'];
@@ -149,27 +149,35 @@ function scanCols_(sh) {
   return { r: rc, t: tc };
 }
 
-/** 단순 트리거: 바코드스캔 탭 A칸에 찍으면(붙여넣기 포함) 그 줄 '스캔시각'에 날짜·시각 기록 */
+/** 시트 줄이 모자라면 늘림 (구글 시트는 끝 줄을 넘어 쓰면 오류) */
+function ensureRows_(sh, lastRow) {
+  const max = sh.getMaxRows();
+  if (lastRow > max) sh.insertRowsAfter(max, Math.max(lastRow - max, 1000));
+}
+
+/** 단순 트리거: 바코드스캔 탭 A칸에 찍으면(붙여넣기 포함) 그 줄 '스캔시각'에 날짜·시각 기록
+ *  - 빠르게 찍어서 기록이 빠진 줄은 다음에 찍을 때 위 30줄 안에서 같이 채움
+ *  - 남은 빈 줄이 200줄보다 적으면 1000줄 추가 */
 function onEdit(e) {
   try {
     const rg = e && e.range;
     if (!rg) return;
     const sh = rg.getSheet();
     if (sh.getName() !== SCAN_SHEET || rg.getColumn() !== 1) return;
-    const r0 = Math.max(2, rg.getRow()), r1 = rg.getRow() + rg.getNumRows() - 1;
+    const last = rg.getRow() + rg.getNumRows() - 1;
+    if (sh.getMaxRows() - last < 200) sh.insertRowsAfter(sh.getMaxRows(), 1000);
+    const r0 = Math.max(2, rg.getRow() - 30), r1 = last;
     if (r1 < r0) return;
     const cols = scanCols_(sh);
     const a = sh.getRange(r0, 1, r1 - r0 + 1, 1).getDisplayValues();
-    const tcell = sh.getRange(r0, cols.t, r1 - r0 + 1, 1);
-    const t = tcell.getDisplayValues();
+    const t = sh.getRange(r0, cols.t, r1 - r0 + 1, 1).getDisplayValues();
     const now = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd HH:mm:ss');
-    let changed = false;
-    const out = t.map(function (v, i) {
-      if (String(a[i][0]).trim() && !String(v[0]).trim()) { changed = true; return [now]; }
-      if (!String(a[i][0]).trim()) return [''];
-      return [v[0]];
-    });
-    if (changed) tcell.setValues(out);
+    for (let i = 0; i < a.length; i++) {
+      const v = String(a[i][0]).trim();
+      if (!v || String(t[i][0]).trim()) continue;
+      if (/^\d{4}\D{1,3}\d{1,2}\D{1,3}\d{1,2}$/.test(v)) continue;     // 날짜 줄은 시각 안 적음
+      sh.getRange(r0 + i, cols.t).setValue(now);
+    }
   } catch (err) {
     // 기록 실패해도 스캔은 그대로
   }
@@ -233,7 +241,10 @@ function addPrinted_(ids, t, pc) {
   }
   const rows = String(ids || '').split(',').map(function (x) { return x.trim(); }).filter(String)
     .map(function (id) { return [id, String(t || ''), String(pc || '')]; });
-  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
+  if (rows.length) {
+    ensureRows_(sh, sh.getLastRow() + rows.length);
+    sh.getRange(sh.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
+  }
   return { added: rows.length };
 }
 
@@ -290,6 +301,7 @@ function appendLotte_(payload, dry) {
     return x;
   });
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
+  ensureRows_(sh, sh.getLastRow() + data.length);
   sh.getRange(sh.getLastRow() + 1, 1, data.length, width).setValues(data);
   return { added: add.length, skipped: skipped };
 }
@@ -447,7 +459,10 @@ function monthlyCleanup() {
       const have = dailyMap_();
       const add = Object.keys(counts).filter(function (d) { return have[d] == null; }).sort()
         .map(function (d) { return [d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8), counts[d]]; });
-      if (add.length) daily.getRange(daily.getLastRow() + 1, 1, add.length, 2).setValues(add);
+      if (add.length) {
+        ensureRows_(daily, daily.getLastRow() + add.length);
+        daily.getRange(daily.getLastRow() + 1, 1, add.length, 2).setValues(add);
+      }
       deleteRowSet_(sh, del);
     }
     // 2) 롯데택배: 집하일 3개월 지난 줄 지우기

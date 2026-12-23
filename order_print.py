@@ -152,9 +152,26 @@ def token_status():
     return "ok", f"정상 (인증 {days:.0f}일 남음, 사용할 때마다 자동 연장)"
 
 
+NEED_SCOPES = ["mall.read_order", "mall.read_product", "mall.write_order"]   # write_order: 배송 탭 '바로 배송 처리'
+
+
+def auth_scope(cfg):
+    have = [x.strip() for x in str(cfg.get("scope") or "").split(",") if x.strip()]
+    return ",".join(dict.fromkeys(have + NEED_SCOPES))
+
+
+def has_scope(name):
+    """저장된 인증에 그 권한이 있는지. 모르면(예전 인증) None"""
+    tok = read_json(TOKEN_FILE, None) or {}
+    sc = tok.get("scopes")
+    if not sc:
+        return None
+    return name in (sc if isinstance(sc, list) else str(sc).split(","))
+
+
 def auth_url(cfg):
     params = {"response_type": "code", "client_id": cfg["client_id"], "state": "orderprint",
-              "redirect_uri": cfg["redirect_uri"], "scope": cfg.get("scope", "mall.read_order,mall.read_product")}
+              "redirect_uri": cfg["redirect_uri"], "scope": auth_scope(cfg)}
     return f"{api_base(cfg)}/oauth/authorize?{urlencode(params)}"
 
 
@@ -191,6 +208,23 @@ def api_get(cfg, token, path, params):
     if r.status_code != 200:
         raise RuntimeError(f"조회 실패 {path} ({r.status_code}): {r.text[:300]}")
     return r.json()
+
+
+def api_post(cfg, token, path, body):
+    """돌려줌: (상태코드, json 또는 글)"""
+    for attempt in range(4):
+        r = requests.post(f"{api_base(cfg)}{path}", json=body, timeout=60,
+                          headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        if r.status_code == 429:
+            time.sleep(2 + attempt * 3)
+            continue
+        break
+    if r.status_code == 401:
+        raise AuthError("API 인증 실패(401)")
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, r.text[:300]
 
 
 def fetch_orders(cfg, token, raw=False):

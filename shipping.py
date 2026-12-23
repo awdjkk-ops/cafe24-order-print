@@ -99,7 +99,8 @@ def build_scan(lotte_items, scan_items):
         w = re.sub(r"\D", "", str(it.get("w", "")))
         if not w:
             continue
-        e = lotte.setdefault(w, {"orders": [], "name": "", "addr": "", "date": "", "other": False})
+        e = lotte.setdefault(w, {"orders": [], "name": "", "addr": "", "date": "", "other": False, "raw": ""})
+        e["raw"] = e["raw"] or str(it.get("o", "")).strip()
         found = ORDER_RE.findall(str(it.get("o", "")))
         for o in found:
             if o not in e["orders"]:
@@ -432,6 +433,70 @@ def write_csv(lines, path=None):
             for code in ln["items"]:
                 w.writerow([ln["order"], code, ln["waybill"]]); n += 1
     return path, len(sel), n
+
+
+# ---------------------------------------------------------------- 카페24에 바로 배송 처리
+DIRECT_MARK = "처리됨(바로 보냄)"
+
+
+def other_list(scan):
+    """카페24 아닌 송장 → [(송장, 롯데 주문번호 칸, 쿠팡?)] — 15자리 숫자 주문번호는 쿠팡 주문"""
+    out = []
+    for w in scan.get("other_wb", {}):
+        raw = (scan.get("lotte", {}).get(w) or {}).get("raw", "")
+        out.append((w, raw, bool(re.fullmatch(r"\d{15}", raw))))
+    return out
+
+
+def lotte_code(cfg, token, orders=None):
+    """카페24의 롯데택배 배송업체 코드 — 이미 롯데로 배송된 품목에서 알아냄 (설정에 저장해 다음부터 그대로 씀)"""
+    if cfg.get("lotte_company_code"):
+        return cfg["lotte_company_code"]
+
+    def find(os_):
+        for o in os_:
+            for it in (o.get("items") or []):
+                name, code = str(it.get("shipping_company_name") or ""), str(it.get("shipping_company_code") or "")
+                if code and "롯데" in name:
+                    return code
+        return None
+    code = find((orders or {}).values())
+    if not code:
+        today = dt.date.today()
+        data = op.api_get(cfg, token, "/admin/orders", {
+            "start_date": (today - dt.timedelta(days=30)).isoformat(), "end_date": today.isoformat(),
+            "order_status": "N30,N40", "embed": "items", "limit": 50})
+        code = find(data.get("orders", []))
+    if not code:
+        raise RuntimeError("카페24의 롯데택배 배송업체 코드를 찾지 못했습니다.\n"
+                           "최근 30일 안에 롯데택배로 배송된 주문이 있어야 자동으로 알 수 있습니다.")
+    cfg["lotte_company_code"] = code
+    try:
+        c = op.read_json(op.CONFIG_FILE, {}) or {}
+        c["lotte_company_code"] = code
+        op.write_json(op.CONFIG_FILE, c)
+    except Exception as e:
+        op.log.warning(f"[배송] 롯데 코드 저장 못함: {e}")
+    return code
+
+
+def _err_text(res):
+    if isinstance(res, dict):
+        e = res.get("error") or {}
+        return str(e.get("message") or e or res)[:200]
+    return str(res)[:200]
+
+
+def ship_one(cfg, token, ln, code):
+    """주문 하나를 송장번호 + 롯데택배 + 배송중으로. 돌려줌: (성공?, 설명)"""
+    body = {"shop_no": 1, "request": {"tracking_no": ln["waybill"], "shipping_company_code": code,
+                                      "status": "shipping", "order_item_code": list(ln["items"])}}
+    st, res = op.api_post(cfg, token, f"/admin/orders/{ln['order']}/shipments", body)
+    if st in (200, 201):
+        return True, "배송중 처리됨"
+    if st == 403:
+        return False, "권한 없음(403) — 관리 탭에서 다시 인증해 주세요"
+    return False, f"실패({st}): {_err_text(res)}"
 
 
 def rows_to_mark(scan, lines, done_orders):

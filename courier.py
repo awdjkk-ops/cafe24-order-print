@@ -218,7 +218,8 @@ def build_courier_rows(rows):
             continue
         seen.add(key)
         out.append({"recipient": recipient, "zip": zip_, "address": address, "tel1": tel1, "tel2": tel2,
-                    "orderNo": order_no, "note": note, "addressChanged": "~" in raw_addr, "extra": False})
+                    "orderNo": order_no, "note": note, "addressChanged": "~" in raw_addr, "extra": False,
+                    "place": str(r.get("_place") or "")})
     return out
 
 
@@ -259,6 +260,57 @@ def compute_highlights(rows):
     return yellow, summary
 
 
+CAND_BOX = "묶음 후보 (주소 다름)"
+NAVER_PAY, SMART_STORE = "NCHECKOUT", "shopn"
+
+
+def compute_candidates(rows, yellow_groups):
+    """이름이 같고 우편번호나 전화번호가 같은데 주소 글자가 달라 묶음으로 안 잡힌 주문 (상세주소 표기가 다른 경우 등)
+    돌려줌: [{'name', 'orderNos', 'addrs', 'naver_mix'}]"""
+    same = {}
+    for g in yellow_groups:
+        for i in g:
+            same[i] = id(g)
+    by_name = {}
+    for i, r in enumerate(rows):
+        if r.get("extra") or not normalize_text(r["recipient"]):
+            continue
+        by_name.setdefault(normalize_text(r["recipient"]), []).append(i)
+    out = []
+    for idxs in by_name.values():
+        if len(idxs) < 2:
+            continue
+        parent = {i: i for i in idxs}
+
+        def root(i):
+            while parent[i] != i:
+                i = parent[i]
+            return i
+        for a in idxs:
+            for b in idxs:
+                if a >= b:
+                    continue
+                ra, rb = rows[a], rows[b]
+                if normalize_text(ra["address"]) == normalize_text(rb["address"]):
+                    continue        # 이미 노란색 묶음
+                zip_same = ra["zip"] and ra["zip"] == rb["zip"]
+                tels_a = {normalize_phone(x) for x in (ra["tel1"], ra["tel2"]) if normalize_phone(x)}
+                tels_b = {normalize_phone(x) for x in (rb["tel1"], rb["tel2"]) if normalize_phone(x)}
+                if zip_same or (tels_a & tels_b):
+                    parent[root(a)] = root(b)
+        groups = {}
+        for i in idxs:
+            groups.setdefault(root(i), []).append(i)
+        for g in groups.values():
+            addrs = list(dict.fromkeys(rows[i]["address"] for i in g))
+            if len(g) < 2 or len(addrs) < 2:
+                continue
+            places = {rows[i].get("place") for i in g}
+            out.append({"name": rows[g[0]]["recipient"], "orderNos": [rows[i]["orderNo"] for i in g], "addrs": addrs,
+                        "naver_mix": NAVER_PAY in places and SMART_STORE in places})
+    return out
+
+
 def compute_blacklist(rows, items):
     """이름+주소 일치 또는 휴대폰 일치 → {줄번호: {level, reasons}}"""
     by_na, by_ph = {}, {}
@@ -288,9 +340,13 @@ def analyze(order_rows, extra_items, blacklist_items):
     extra = extra_to_courier_rows(extra_items)
     allrows = courier + extra
     yellow, summary = compute_highlights(allrows)
+    groups = []
+    for g in summary:
+        groups.append([i for i, r in enumerate(allrows) if r["orderNo"] in g["orderNos"] and i in yellow])
     bl = compute_blacklist(allrows, blacklist_items)
     return {
         "rows": allrows, "extra": extra, "yellow": yellow, "bundle": summary, "blacklist": bl,
+        "cands": compute_candidates(allrows, groups),
         "jeju": [r for r in allrows if is_jeju(r["address"])],
         "tilde": [r["recipient"] for r in allrows if r["addressChanged"]],
         "messages": [r for r in courier if is_important_message(r["note"])],
@@ -301,6 +357,11 @@ def summary_texts(a):
     """화면의 확인 상자에 넣을 글 (웹 도구와 같은 형식)"""
     return {
         "묶음배송 확인": "\n".join(f"{g['name']} / {g['count']}건 묶음 / {' / '.join(g['orderNos'])}" for g in a["bundle"]),
+        CAND_BOX: "\n".join(
+            f"{g['name']} / {len(g['orderNos'])}건 / {' / '.join(g['orderNos'])}"
+            + "".join(f"\n   {'①②③④⑤⑥⑦⑧⑨'[k] if k < 9 else '-'} {ad}" for k, ad in enumerate(g["addrs"]))
+            + ("\n   ※ 네이버페이+스마트스토어 — 묶으면 한쪽은 자체배송(직접전달)" if g["naver_mix"] else "")
+            for g in a.get("cands", [])),
         "제주도 확인": "\n".join(f"{r['orderNo']} / {r['recipient']} / {r['tel1']} / {r['tel2']}" for r in a["jeju"]),
         "주소 '~' 변경 확인": "\n".join(a["tilde"]),
         "중요 배송메세지 확인": "\n".join(f"{r['orderNo']} / {r['note']}" for r in a["messages"]),

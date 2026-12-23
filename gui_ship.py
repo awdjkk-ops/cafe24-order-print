@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """통합 창 - '배송' 탭: 바코드로 찍은 송장 → 카페24 배송 처리 (일괄배송 엑셀 / 바로 처리)"""
 import os
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -9,6 +10,65 @@ import order_print as op
 import shipping as S
 import theme as T
 from gui_schedule import hint
+
+
+def copy_text_cells(widget, rows):
+    """표(줄×칸)를 복사. 윈도우에서는 엑셀용 HTML도 같이 넣어 긴 숫자가 텍스트로 붙도록 (7.67E+14·끝자리 0 방지)
+    돌려줌: True = 텍스트 표시까지 넣음, False = 일반 글자로만 복사"""
+    plain = "\r\n".join("\t".join(str(c) for c in r) for r in rows)
+    if os.name == "nt":
+        try:
+            _win_clip(plain, rows)
+            return True
+        except Exception as e:
+            op.log.warning(f"[복사] 엑셀용 복사 실패, 글자로만 복사: {e}")
+    widget.clipboard_clear(); widget.clipboard_append(plain); widget.update()
+    return False
+
+
+def _win_clip(plain, rows):
+    import ctypes
+    from ctypes import wintypes
+    from html import escape
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    td = "<td style='mso-number-format:\"\\@\"'>"
+    table = "<table>" + "".join("<tr>" + "".join(f"{td}{escape(str(c))}</td>" for c in r) + "</tr>" for r in rows) + "</table>"
+    pre = "<html><head><meta charset='utf-8'></head><body><!--StartFragment-->"
+    post = "<!--EndFragment--></body></html>"
+    head = "Version:0.9\r\nStartHTML:{:010d}\r\nEndHTML:{:010d}\r\nStartFragment:{:010d}\r\nEndFragment:{:010d}\r\n"
+    hlen = len(head.format(0, 0, 0, 0).encode())
+    body = (pre + table + post).encode("utf-8")
+    sf = hlen + len(pre.encode()); ef = sf + len(table.encode())
+    html = head.format(hlen, hlen + len(body), sf, ef).encode() + body
+
+    def put(fmt, data):
+        h = k32.GlobalAlloc(0x0002, len(data))
+        ptr = k32.GlobalLock(h)
+        ctypes.memmove(ptr, data, len(data))
+        k32.GlobalUnlock(h)
+        if not u32.SetClipboardData(fmt, h):
+            raise OSError("SetClipboardData 실패")
+    for _ in range(10):
+        if u32.OpenClipboard(None):
+            break
+        import time as _t; _t.sleep(0.05)
+    else:
+        raise OSError("클립보드를 열 수 없음")
+    try:
+        u32.EmptyClipboard()
+        put(13, (plain + "\0").encode("utf-16-le"))                       # CF_UNICODETEXT
+        put(u32.RegisterClipboardFormatW("HTML Format"), html + b"\0")
+    finally:
+        u32.CloseClipboard()
 
 COLS = [("wb", "송장번호", 115), ("order", "주문번호", 150), ("name", "받는 분", 80),
         ("status", "카페24 상태", 130), ("items", "품목", 44), ("note", "비고", 420)]
@@ -275,12 +335,13 @@ class ShipTab(ttk.Frame):
                 remaining = S.fetch_remaining(cfg, token, days)
                 printed, old = S.load_printed(cfg)
             lines = S.plan(scan, orders, remaining, printed)
-            return {"scan": scan, "lines": lines, "n_lotte": len(lotte), "bundle": S.bundle_panel(lines, orders, remaining, printed, scan),
+            return {"scan": scan, "lines": lines, "orders": orders, "n_lotte": len(lotte), "bundle": S.bundle_panel(lines, orders, remaining, printed, scan),
                     "n_scan": len(scans), "header": header, "old_script": old}
         self.app.bg(work, self._loaded, "배송 시트·카페24 주문 확인 중...", progress=True)
 
     def _loaded(self, r):
         self.scan, self.lines, self.bundle = r["scan"], r["lines"], r.get("bundle", [])
+        self.orders = r.get("orders") or {}
         sc = self.scan
         if not r["header"] and r["n_lotte"] == 0:
             messagebox.showwarning("배송", "'롯데택배' 탭에서 '운송장번호' 머리줄을 찾지 못했습니다.\n롯데 엑셀을 머리줄째 붙여넣어 주세요.")
@@ -291,7 +352,9 @@ class ShipTab(ttk.Frame):
         if sc["unknown"]:
             sub.append(f"⚠ 롯데 자료에 없는 송장 {len(sc['unknown'])}개(기간을 늘리거나 롯데 엑셀 붙여넣기 확인)")
         if sc["other_wb"]:
-            sub.append(f"카페24 아닌 송장 {len(sc['other_wb'])}개(다른 판매처·추가배송 — 무시)")
+            n_cp = sum(1 for x in S.other_list(sc) if x[2])
+            sub.append(f"카페24 아닌 송장 {len(sc['other_wb'])}개" + (f"(쿠팡 {n_cp}개 — [찍힌 번호 문제 보기]에서 복사)" if n_cp else
+                                                                 "(다른 판매처·추가배송 — 무시)"))
         if r.get("old_script"):
             sub.append("⚠ 배송 시트 Apps Script가 예전 버전이라 출력 기록을 못 읽음(새 코드로 '새 버전' 배포 필요)")
         self.sub_lb.configure(text=" · ".join(sub))
@@ -589,13 +652,38 @@ class ShipTab(ttk.Frame):
         if not sc:
             return
         parts = []
+        others = S.other_list(sc)
+        coupang = [(w, raw) for w, raw, cp in others if cp]
+        if coupang:
+            parts.append(f"쿠팡 송장 {len(coupang)}개 (묶음배송번호   송장번호 · 쿠팡 Wing에서 발송 처리):\n"
+                         + "\n".join(f"  {raw}   {w}" for w, raw in coupang))
+        rest = [(w, raw) for w, raw, cp in others if not cp]
+        if rest:
+            parts.append("그 밖의 카페24 아닌 송장 (다른 판매처·추가배송):\n"
+                         + "\n".join(f"  {w}" + (f"   ({raw[:20]})" if raw else "") for w, raw in rest[:40]))
         if sc["unknown"]:
             parts.append("롯데 자료(최근 기간)에 없는 12자리 송장:\n" + "\n".join(f"  {w}" for w in list(sc["unknown"])[:40]))
         if sc["bad"]:
             parts.append(f"12자리가 아닌 번호 {len(sc['bad'])}개 (예: {', '.join(sc['bad_samples'])})")
-        if sc["other_wb"]:
-            parts.append("카페24 주문번호가 없는 송장 (다른 판매처·추가배송):\n" + "\n".join(f"  {w}" for w in list(sc["other_wb"])[:40]))
-        messagebox.showinfo("찍힌 번호 문제", "\n\n".join(parts) or "문제 있는 번호가 없습니다.")
+        if not parts:
+            messagebox.showinfo("찍힌 번호 문제", "문제 있는 번호가 없습니다.")
+            return
+        win = tk.Toplevel(self)
+        win.title("찍힌 번호 문제"); win.configure(bg=T.BG); win.transient(self.winfo_toplevel())
+        t = T.text_box(tk.Text(win, width=60, height=26, wrap="word"))
+        t.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+        t.insert("1.0", "\n\n".join(parts)); t.configure(state="disabled")
+        bf = ttk.Frame(win, style="Page.TFrame"); bf.pack(fill="x", padx=12, pady=(0, 12))
+        if coupang:
+            def cp_coupang():
+                rows = [["묶음배송번호", "송장번호"]] + [[raw, w] for w, raw in coupang]
+                as_text = copy_text_cells(self, rows)
+                self.app.flash(f"쿠팡 송장 {len(coupang)}개 복사함 (묶음배송번호·송장번호"
+                               + (" · 엑셀에 텍스트로 붙음)" if as_text else ")"))
+            ttk.Button(bf, text=f"쿠팡 송장 복사 ({len(coupang)}개)", style="Accent.TButton", command=cp_coupang).pack(side="left")
+            ttk.Label(bf, text="  엑셀 '바코드찍은것 복사' 시트 A1에 Ctrl+V — 묶음배송번호·송장번호가 깨지지 않고 텍스트로 들어갑니다",
+                      style="PageHint.TLabel", wraplength=380).pack(side="left")
+        ttk.Button(bf, text="닫기", command=win.destroy).pack(side="right")
 
     # ---------------------------------------------------------------- 처리
     def _after(self, done_orders, mark_text):
@@ -651,9 +739,75 @@ class ShipTab(ttk.Frame):
         op.open_file(os.path.dirname(str(path)))
 
     def ship_direct(self):
-        messagebox.showinfo("카페24에 바로 배송 처리",
-                            "이 기능은 마지막 단계에서 켜집니다.\n\n카페24 앱에 '주문 쓰기' 권한을 추가하고 다시 인증해야 "
-                            "쓸 수 있습니다. 그전까지는 [카페24 일괄배송 엑셀 만들기]를 써 주세요.")
+        """체크한 주문을 카페24에 바로 송장번호 + 롯데택배 + 배송중으로 처리 (엑셀 업로드 없이)"""
+        sel = S.selected(self.lines)
+        if not sel:
+            messagebox.showinfo("카페24에 바로 배송 처리", "체크한 주문이 없습니다. [바코드 스캔 불러오기]부터 해 주세요.")
+            return
+        if op.has_scope("mall.write_order") is False:
+            messagebox.showwarning("카페24에 바로 배송 처리",
+                                   "이 PC의 카페24 인증에는 '주문 쓰기' 권한이 없습니다.\n\n"
+                                   "관리 탭 → [① 인증 시작] → 승인 → 주소 붙여넣기 → [② 인증 완료]로 한 번 다시 인증해 주세요.\n"
+                                   "(그전까지는 [카페24 일괄배송 엑셀 만들기]를 쓰시면 됩니다)")
+            return
+        warn = [ln for ln in sel if ln["kind"] in ("claim", "bundle", "nowb")]
+        off = [ln for ln in self.lines if ln["kind"] == "nowb" and not ln["check"]]
+        msg = (f"주문 {len(sel)}건(품목 {sum(len(ln['items']) for ln in sel)}줄)을 카페24에 바로\n"
+               "송장번호 + 롯데택배 + '배송중'으로 처리할까요?\n\n"
+               "※ 엑셀 업로드와 같은 처리입니다. 처리하면 손님께 배송 알림이 가고, 되돌리려면 카페24에서 직접 고쳐야 합니다.")
+        if warn:
+            msg += f"\n\n노란·주황·빨간 줄 {len(warn)}건도 체크돼 있습니다. 한 번 더 확인해 주세요."
+        if off:
+            msg += (f"\n\n송장 없는 같은 받는 분 주문 {len(off)}건은 이번에 안 보냅니다:\n"
+                    + "\n".join(f"  {ln['order']} {ln['name']}" for ln in off[:8]))
+        if not messagebox.askyesno("카페24에 바로 배송 처리", msg):
+            return
+        cfg, orders = self.app.cfg, getattr(self, "orders", {})
+        todo = list(sel)
+
+        def work(prog):
+            token = op.get_access_token(cfg)
+            code = S.lotte_code(cfg, token, orders)
+            res = []
+            for k, ln in enumerate(todo):
+                prog(k, len(todo))
+                try:
+                    ok, why = S.ship_one(cfg, token, ln, code)
+                except op.AuthError as e:
+                    ok, why = False, f"인증 오류 — 관리 탭에서 다시 인증해 주세요 ({e})"
+                except Exception as e:
+                    ok, why = False, f"오류: {e}"
+                res.append((ln, ok, why))
+                op.log.info(f"[배송] 바로 처리 {ln['order']} 송장 {ln['waybill']} 품목 {len(ln['items'])}: {why}")
+                if not ok and ("403" in why or "인증" in why):
+                    res += [(x, False, "처리 안 함 (권한·인증 문제로 멈춤)") for x in todo[k + 1:]]
+                    break
+                time.sleep(0.3)
+            prog(len(todo), len(todo))
+            return res
+
+        def done(res):
+            ok_orders = {ln["order"] for ln, ok, _ in res if ok}
+            fails = [(ln, why) for ln, ok, why in res if not ok]
+            for ln, why in fails:
+                ln["note"] = f"⚠ 바로 처리 실패: {why}"
+            if ok_orders:
+                self._after(ok_orders, S.DIRECT_MARK)
+            else:
+                self._draw()
+            conf = [ln for ln in self.lines if ln["kind"] == "conflict"]
+            txt = f"카페24에 배송중으로 처리: 주문 {len(ok_orders)}건"
+            if fails:
+                txt += f"\n\n⚠ 처리 못 한 주문 {len(fails)}건 (표에 그대로 체크돼 있습니다):\n" + "\n".join(
+                    f"  {ln['order']} · {why}" for ln, why in fails[:12])
+                if len(fails) > 12:
+                    txt += f"\n  … 외 {len(fails) - 12}건"
+                txt += "\n\n다시 누르면 남은 주문만 다시 시도합니다. 계속 안 되면 [일괄배송 엑셀 만들기]로 처리해 주세요."
+            if conf:
+                txt += ("\n\n⚠ 자체배송(직접전달)으로 따로 처리할 주문:\n"
+                        + "\n".join(f"  {ln['order']} · {ln['place']} · {ln['name']}" for ln in conf))
+            (messagebox.showwarning if fails else messagebox.showinfo)("카페24에 바로 배송 처리", txt)
+        self.app.bg(work, done, "카페24에 배송 처리하는 중", progress=True)
 
     def _menu(self, e):
         iid = self.tree.identify_row(e.y)
@@ -709,7 +863,8 @@ class ShipTab(ttk.Frame):
 
     def _copy(self, text, what):
         self.clipboard_clear(); self.clipboard_append(text); self.update()
-        self.app.flash(f"{what} 복사함: {text}")
+        lines = text.splitlines()
+        self.app.flash(f"{what} 복사함: {lines[0] if lines else ''}" + (f" 외 {len(lines) - 1}줄" if len(lines) > 1 else ""))
 
     def open_review(self):
         rl = S.review_lines(self.lines)
